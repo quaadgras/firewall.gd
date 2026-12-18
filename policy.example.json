@@ -16,7 +16,8 @@
         "/home/USER/.profile",
         "/home/USER/.bashrc",
         "/home/USER/.bash_profile",
-        "/home/USER/.config/fish"
+        "/home/USER/.config/fish",
+        "/home/USER/.config/micro"
       ],
       "guard": ["write"],
       "allow": []
