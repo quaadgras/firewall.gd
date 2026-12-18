@@ -19,11 +19,13 @@ EOF
 	exit 2
 }
 
-# Where the files go, which is where a boot finds them. DESTDIR is a staging
-# root, empty by default, and never appears in what the hook says.
-PREFIX=${PREFIX:-/usr/local}
-CONFDIR=${CONFDIR:-/etc/firewall.gd}
-RUNIT=${RUNIT:-/etc/runit}
+# Where the files go, which is where a boot finds them, and only -prefix
+# changes it: a PREFIX in the environment, as sudo -E or a root shell would
+# carry, would install somewhere else and write that path into the hook.
+PREFIX=/usr/local
+CONFDIR=/etc/firewall.gd
+RUNIT=/etc/runit
+# A staging root, empty by default, and never appearing in what the hook says.
 DESTDIR=${DESTDIR:-}
 
 POLICY=
@@ -49,6 +51,16 @@ while [ $# -gt 0 ]; do
 	*) echo "install.sh: unknown argument $1" >&2; usage ;;
 	esac
 done
+
+# A machine that does not run runit has no stage 1 to source the hook, and a
+# hook nothing sources would leave the machine up with no guard, so this is
+# refused before anything is written.
+if [ ! -x "$DESTDIR$RUNIT/1" ]; then
+	echo "install.sh: $DESTDIR$RUNIT/1 is not there, and there is nothing to install a hook in" >&2
+	echo "install.sh: this is not a runit system, or DESTDIR is wrong" >&2
+	echo "install.sh: start the daemon yourself, at the point in the boot you want" >&2
+	exit 1
+fi
 
 command -v go >/dev/null 2>&1 || {
 	echo "install.sh: go is not installed" >&2
