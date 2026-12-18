@@ -1,0 +1,3 @@
+package guard
+
+//go:generate go tool bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -I../../bpf/headers" -target bpfel -type lineage -type exe_id -type rule -type allow_key -type exec_event -type access_event bpf ../../bpf/firewall.bpf.c

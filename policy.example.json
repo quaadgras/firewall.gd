@@ -1,0 +1,21 @@
+{
+  "rules": [
+    {
+      "name": "ssh-keys",
+      "paths": ["/home/USER/.ssh"],
+      "guard": ["read", "write"],
+      "allow": []
+    },
+    {
+      "name": "shell-startup",
+      "paths": [
+        "/home/USER/.profile",
+        "/home/USER/.bashrc",
+        "/home/USER/.bash_profile",
+        "/home/USER/.config/fish"
+      ],
+      "guard": ["write"],
+      "allow": []
+    }
+  ]
+}
