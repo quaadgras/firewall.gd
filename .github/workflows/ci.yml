@@ -35,17 +35,31 @@ jobs:
       # whether they came from here or from a mirror, and apt checks them
       # against the index either way. A tag is what a release is made from, and
       # so a tag installs without a cache and takes what the runner has.
+      #
+      # The image is in the key, because packages of one release are not those
+      # of another, and the key is written here rather than in the key below,
+      # which cannot see the environment of the runner.
       - name: a directory to cache the packages in
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        run: mkdir -p "$HOME/apt-archives/partial"
+        run: |
+          set -eu
+          set -x
+          mkdir -p "$HOME/apt-archives/partial"
+          # The key has the arch and the image, because packages of one image
+          # are not those of another, and a key that changes when the toolchain
+          # changes is a key worth missing.
+          {
+            echo "key=apt-$(dpkg --print-architecture)-$ImageOS-$ImageVersion-"
+          } >>"$GITHUB_OUTPUT"
+        id: arch
 
       - uses: actions/cache@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           path: ~/apt-archives
-          key: apt-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: ${{ steps.arch.outputs.key }}${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
-            apt-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-
+            ${{ steps.arch.outputs.key }}
 
       # The tests build the daemon and the guest from what is in the tree, so
       # the kernel side is generated first: what is tested is what would be
