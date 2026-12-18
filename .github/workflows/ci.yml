@@ -31,13 +31,40 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # What is downloaded is not what is built: the packages are unpacked
+      # whether they came from here or from a mirror, and apt checks them
+      # against the index either way. A tag is what a release is made from, and
+      # so a tag installs without a cache and takes what the runner has.
+      - name: a directory to cache the packages in
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: mkdir -p "$HOME/apt-archives/partial"
+
+      - uses: actions/cache@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          path: ~/apt-archives
+          key: apt-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-
+
       # The tests build the daemon and the guest from what is in the tree, so
       # the kernel side is generated first: what is tested is what would be
       # built, and not an object left in the repository.
       - name: the toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm linux-libc-dev
+          # The packages are downloaded here, and kept, so that a later run on
+          # this branch does not download them again. The directory has to be
+          # one the runner user can write to, or the save fails.
+          sudo apt-get install -y \
+            -o Dir::Cache::Archives="$HOME/apt-archives" \
+            clang llvm linux-libc-dev qemu-system-x86
+          # Anything no longer in the archive is of no use to a later run.
+          sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
+          # The debs are root's, and the save runs as the runner.
+          sudo chown -R "$USER" "$HOME/apt-archives"
+          # The kernel is only readable by root, and the tests boot it.
+          sudo chmod a+r "/boot/vmlinuz-$(uname -r)"
           clang --version
 
       # The headers are in the multiarch directory, which a build for the host
@@ -54,12 +81,6 @@ jobs:
       # kernel they would boot has what they need.
       - name: the kernel has BPF LSM
         run: grep -x 'CONFIG_BPF_LSM=y' "/boot/config-$(uname -r)"
-
-      - name: qemu
-        run: |
-          sudo apt-get install -y qemu-system-x86
-          # The kernel is only readable by root, and the tests boot it.
-          sudo chmod a+r "/boot/vmlinuz-$(uname -r)"
 
       - run: go vet ./...
 
