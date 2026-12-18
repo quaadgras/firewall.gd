@@ -154,6 +154,7 @@ const (
 	bpfMapDescriptors             = "descriptors"
 	bpfMapDesktopAllowed          = "desktop_allowed"
 	bpfMapDesktopPatterns         = "desktop_patterns"
+	bpfMapDesktopSocks            = "desktop_socks"
 	bpfMapEnvExcept               = "env_except"
 	bpfMapEnvWorks                = "env_works"
 	bpfMapEvents                  = "events"
@@ -173,6 +174,8 @@ const (
 	bpfProgAuditInodeUnlink       = "audit_inode_unlink"
 	bpfProgAuditPtraceAccessCheck = "audit_ptrace_access_check"
 	bpfProgAuditPtraceTraceme     = "audit_ptrace_traceme"
+	bpfProgAuditSocketRecvmsg     = "audit_socket_recvmsg"
+	bpfProgAuditSocketSendmsg     = "audit_socket_sendmsg"
 	bpfProgDesktopConnect         = "desktop_connect"
 	bpfProgLsmFileOpen            = "lsm_file_open"
 	bpfProgLsmInodeCreate         = "lsm_inode_create"
@@ -180,11 +183,15 @@ const (
 	bpfProgLsmInodeUnlink         = "lsm_inode_unlink"
 	bpfProgLsmPtraceAccessCheck   = "lsm_ptrace_access_check"
 	bpfProgLsmPtraceTraceme       = "lsm_ptrace_traceme"
+	bpfProgLsmSocketRecvmsg       = "lsm_socket_recvmsg"
+	bpfProgLsmSocketSendmsg       = "lsm_socket_sendmsg"
 	bpfProgOnExec                 = "on_exec"
 	bpfProgOnExit                 = "on_exit"
 	bpfProgOnFork                 = "on_fork"
+	bpfProgOnListen               = "on_listen"
 	bpfProgOnMmap                 = "on_mmap"
 	bpfProgOnMprotect             = "on_mprotect"
+	bpfProgOnUnixConnect          = "on_unix_connect"
 	bpfVarArgsKey                 = "args_key"
 	bpfVarEnforcing               = "enforcing"
 	bpfVarInitMntNs               = "init_mnt_ns"
@@ -246,6 +253,8 @@ type bpfProgramSpecs struct {
 	AuditInodeUnlink       *ebpf.ProgramSpec `ebpf:"audit_inode_unlink"`
 	AuditPtraceAccessCheck *ebpf.ProgramSpec `ebpf:"audit_ptrace_access_check"`
 	AuditPtraceTraceme     *ebpf.ProgramSpec `ebpf:"audit_ptrace_traceme"`
+	AuditSocketRecvmsg     *ebpf.ProgramSpec `ebpf:"audit_socket_recvmsg"`
+	AuditSocketSendmsg     *ebpf.ProgramSpec `ebpf:"audit_socket_sendmsg"`
 	DesktopConnect         *ebpf.ProgramSpec `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.ProgramSpec `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.ProgramSpec `ebpf:"lsm_inode_create"`
@@ -253,11 +262,15 @@ type bpfProgramSpecs struct {
 	LsmInodeUnlink         *ebpf.ProgramSpec `ebpf:"lsm_inode_unlink"`
 	LsmPtraceAccessCheck   *ebpf.ProgramSpec `ebpf:"lsm_ptrace_access_check"`
 	LsmPtraceTraceme       *ebpf.ProgramSpec `ebpf:"lsm_ptrace_traceme"`
+	LsmSocketRecvmsg       *ebpf.ProgramSpec `ebpf:"lsm_socket_recvmsg"`
+	LsmSocketSendmsg       *ebpf.ProgramSpec `ebpf:"lsm_socket_sendmsg"`
 	OnExec                 *ebpf.ProgramSpec `ebpf:"on_exec"`
 	OnExit                 *ebpf.ProgramSpec `ebpf:"on_exit"`
 	OnFork                 *ebpf.ProgramSpec `ebpf:"on_fork"`
+	OnListen               *ebpf.ProgramSpec `ebpf:"on_listen"`
 	OnMmap                 *ebpf.ProgramSpec `ebpf:"on_mmap"`
 	OnMprotect             *ebpf.ProgramSpec `ebpf:"on_mprotect"`
+	OnUnixConnect          *ebpf.ProgramSpec `ebpf:"on_unix_connect"`
 }
 
 // bpfMapSpecs contains maps before they are loaded into the kernel.
@@ -270,6 +283,7 @@ type bpfMapSpecs struct {
 	Descriptors     *ebpf.MapSpec `ebpf:"descriptors"`
 	DesktopAllowed  *ebpf.MapSpec `ebpf:"desktop_allowed"`
 	DesktopPatterns *ebpf.MapSpec `ebpf:"desktop_patterns"`
+	DesktopSocks    *ebpf.MapSpec `ebpf:"desktop_socks"`
 	EnvExcept       *ebpf.MapSpec `ebpf:"env_except"`
 	EnvWorks        *ebpf.MapSpec `ebpf:"env_works"`
 	Events          *ebpf.MapSpec `ebpf:"events"`
@@ -328,6 +342,7 @@ type bpfMaps struct {
 	Descriptors     *ebpf.Map `ebpf:"descriptors"`
 	DesktopAllowed  *ebpf.Map `ebpf:"desktop_allowed"`
 	DesktopPatterns *ebpf.Map `ebpf:"desktop_patterns"`
+	DesktopSocks    *ebpf.Map `ebpf:"desktop_socks"`
 	EnvExcept       *ebpf.Map `ebpf:"env_except"`
 	EnvWorks        *ebpf.Map `ebpf:"env_works"`
 	Events          *ebpf.Map `ebpf:"events"`
@@ -351,6 +366,7 @@ func (m *bpfMaps) Close() error {
 		m.Descriptors,
 		m.DesktopAllowed,
 		m.DesktopPatterns,
+		m.DesktopSocks,
 		m.EnvExcept,
 		m.EnvWorks,
 		m.Events,
@@ -394,6 +410,8 @@ type bpfPrograms struct {
 	AuditInodeUnlink       *ebpf.Program `ebpf:"audit_inode_unlink"`
 	AuditPtraceAccessCheck *ebpf.Program `ebpf:"audit_ptrace_access_check"`
 	AuditPtraceTraceme     *ebpf.Program `ebpf:"audit_ptrace_traceme"`
+	AuditSocketRecvmsg     *ebpf.Program `ebpf:"audit_socket_recvmsg"`
+	AuditSocketSendmsg     *ebpf.Program `ebpf:"audit_socket_sendmsg"`
 	DesktopConnect         *ebpf.Program `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.Program `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.Program `ebpf:"lsm_inode_create"`
@@ -401,11 +419,15 @@ type bpfPrograms struct {
 	LsmInodeUnlink         *ebpf.Program `ebpf:"lsm_inode_unlink"`
 	LsmPtraceAccessCheck   *ebpf.Program `ebpf:"lsm_ptrace_access_check"`
 	LsmPtraceTraceme       *ebpf.Program `ebpf:"lsm_ptrace_traceme"`
+	LsmSocketRecvmsg       *ebpf.Program `ebpf:"lsm_socket_recvmsg"`
+	LsmSocketSendmsg       *ebpf.Program `ebpf:"lsm_socket_sendmsg"`
 	OnExec                 *ebpf.Program `ebpf:"on_exec"`
 	OnExit                 *ebpf.Program `ebpf:"on_exit"`
 	OnFork                 *ebpf.Program `ebpf:"on_fork"`
+	OnListen               *ebpf.Program `ebpf:"on_listen"`
 	OnMmap                 *ebpf.Program `ebpf:"on_mmap"`
 	OnMprotect             *ebpf.Program `ebpf:"on_mprotect"`
+	OnUnixConnect          *ebpf.Program `ebpf:"on_unix_connect"`
 }
 
 func (p *bpfPrograms) Close() error {
@@ -416,6 +438,8 @@ func (p *bpfPrograms) Close() error {
 		p.AuditInodeUnlink,
 		p.AuditPtraceAccessCheck,
 		p.AuditPtraceTraceme,
+		p.AuditSocketRecvmsg,
+		p.AuditSocketSendmsg,
 		p.DesktopConnect,
 		p.LsmFileOpen,
 		p.LsmInodeCreate,
@@ -423,11 +447,15 @@ func (p *bpfPrograms) Close() error {
 		p.LsmInodeUnlink,
 		p.LsmPtraceAccessCheck,
 		p.LsmPtraceTraceme,
+		p.LsmSocketRecvmsg,
+		p.LsmSocketSendmsg,
 		p.OnExec,
 		p.OnExit,
 		p.OnFork,
+		p.OnListen,
 		p.OnMmap,
 		p.OnMprotect,
+		p.OnUnixConnect,
 	)
 }
 

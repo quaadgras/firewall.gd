@@ -117,6 +117,32 @@ struct vm_area_struct {
 
 struct sockaddr;
 
+struct sock_common {
+	unsigned short skc_family;
+} CORE;
+
+struct sock {
+	struct sock_common __sk_common;
+} CORE;
+
+struct socket {
+	struct sock *sk;
+} CORE;
+
+struct sockaddr_un {
+	unsigned short sun_family;
+	char sun_path[108];
+} CORE;
+
+struct unix_address {
+	int len;
+	struct sockaddr_un name[0];
+} CORE;
+
+struct unix_sock {
+	struct unix_address *addr;
+} CORE;
+
 struct bpf_sock_addr_kern {
 	struct sockaddr *uaddr;
 } CORE;
@@ -234,6 +260,7 @@ enum access_op {
 	OP_RENAME = 3,
 	OP_CREATE = 4,
 	OP_CONNECT = 5,
+	OP_USE = 6,
 };
 
 #define RULE_DESKTOP 0xffffffffU // not a rule of the policy: the desktop's sockets
@@ -368,6 +395,22 @@ struct {
 	__type(key, __u64);
 	__type(value, __u8);
 } desktop_allowed SEC(".maps");
+
+// What is known of a socket: it is one that only the desktop connects to, or
+// it is such a connection. A connection to the compositor that is left open
+// in a program that the desktop starts, or handed to one, is of no use to
+// it: only the lineages in desktop_allowed can send and receive on it.
+enum {
+	SOCK_LISTENER = 1,   // made by a program of the desktop, for the desktop
+	SOCK_CONNECTION = 2, // to the compositor, or to such a listener
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u32);
+} desktop_socks SEC(".maps");
 
 // glob_work is what a path is matched with. It is kept with the task for the
 // reasons that env_work is.
@@ -1357,6 +1400,125 @@ static long glob_step(__u64 i, void *data)
 
 static const char sandbox_suffix[8] = ".sandbox";
 
+// desktop_on reports whether the policy names sockets of a desktop at all.
+static __always_inline bool desktop_on(void)
+{
+	struct socket_path *first;
+	__u32 zero = 0;
+
+	first = bpf_map_lookup_elem(&desktop_patterns, &zero);
+	return first && first->path[0];
+}
+
+// of_desktop reports whether the lineage of the current process is one of
+// those that make up the desktop, or exempt. l and f are what it found.
+static __always_inline bool of_desktop(struct task_struct *task, struct lineage **l, struct link **f)
+{
+	__u32 tgid = task->tgid;
+	__u64 hash;
+
+	*f = 0;
+	*l = bpf_task_storage_get(&lineages, task, 0, 0);
+	if (!*l)
+		return false;
+	if ((*l)->exempt)
+		return true;
+	*f = bpf_map_lookup_elem(&foreign, &tgid);
+	hash = *f ? mix((*l)->hash, *f) : (*l)->hash;
+	return bpf_map_lookup_elem(&desktop_allowed, &hash);
+}
+
+// ends_sandbox reports whether the path in w, of len characters, is of a
+// socket for sandboxed clients.
+static __always_inline bool ends_sandbox(struct glob_work *w, __u32 len)
+{
+	bool same = true;
+	__u32 i;
+
+	if (len < sizeof(sandbox_suffix))
+		return false;
+	for (i = 0; i < sizeof(sandbox_suffix); i++)
+		if (w->path[(len - sizeof(sandbox_suffix) + i) & (PATH_BUF - 1)] != sandbox_suffix[i])
+			same = false;
+	return same;
+}
+
+// matches reports whether the path in w is one that the policy names.
+static __always_inline bool matches(struct glob_work *w)
+{
+	struct glob_state st = { .w = w };
+	__u32 i;
+
+	for (i = 0; i < PATTERNS; i++) {
+		__u32 k = i;
+
+		st.pattern = bpf_map_lookup_elem(&desktop_patterns, &k);
+		if (!st.pattern || !st.pattern->path[0])
+			return false;
+		w->p = 0;
+		w->t = 0;
+		w->star = 0;
+		w->star_p = 0;
+		w->star_t = 0;
+		w->matched = 0;
+		bpf_loop(PATH_BUF * PATH_BUF, glob_step, &st, 0);
+		if (w->matched)
+			return true;
+	}
+	return false;
+}
+
+// bound reads the path that the socket sk listens at into w, and returns its
+// length: zero if it has none, or a name that is not a path.
+static __always_inline __u32 bound(struct glob_work *w, struct sock *sk)
+{
+	struct unix_address *addr = 0;
+	long n;
+
+	__builtin_memset(w->path, 0, sizeof(w->path));
+	if (bpf_probe_read_kernel(&addr, sizeof(addr), &((struct unix_sock *)sk)->addr) || !addr)
+		return 0;
+	n = bpf_probe_read_kernel_str(w->path, SUN_PATH, &addr->name[0].sun_path);
+	return n > 1 ? n - 1 : 0;
+}
+
+static __always_inline void report_desktop(struct task_struct *task, __u32 op, struct lineage *l, struct link *f, const char *path)
+{
+	struct access_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	if (!e)
+		return;
+	e->type = EVENT_ACCESS;
+	e->op = op;
+	e->pid = pid_tgid >> 32;
+	e->tid = (__u32)pid_tgid;
+	e->uid = (__u32)bpf_get_current_uid_gid();
+	e->rule = RULE_DESKTOP;
+	e->want = 0;
+	e->flags = enforcing ? ACCESS_DENIED : 0;
+	__builtin_memset(&e->target, 0, sizeof(e->target));
+	bpf_get_current_comm(e->comm, sizeof(e->comm));
+	if (path) {
+		__builtin_memcpy(e->name, path, sizeof(e->name));
+		e->name[sizeof(e->name) - 1] = 0;
+	} else {
+		e->name[0] = 0;
+	}
+	if (l) {
+		__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
+		if (f) {
+			struct link link = *f;
+
+			append(&e->lineage, &link);
+		}
+	} else {
+		__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
+		e->flags |= ACCESS_UNTRACKED;
+	}
+	bpf_ringbuf_submit(e, 0);
+}
+
 // A connection to a socket of the desktop, by a process whose lineage the
 // policy does not allow there, is made to the socket for sandboxed clients.
 // This is how a compositor that knows nothing of lineages is made to treat a
@@ -1366,37 +1528,17 @@ int desktop_connect(struct bpf_sock_addr *ctx)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
 	struct bpf_sock_addr_kern *sa;
-	struct glob_state st = {};
-	struct access_event *e;
 	struct glob_work *w;
-	struct link *f = 0;
 	struct lineage *l;
-	__u64 pid_tgid, hash;
-	__u32 tgid, i, len;
+	struct link *f;
 	int verdict = 1;
-	bool is = false;
+	__u32 i, len;
 	long n;
 
-	if (ctx->user_family != AF_UNIX)
+	if (ctx->user_family != AF_UNIX || !desktop_on())
 		return 1;
-	// Nothing is of the desktop where the policy has no pattern.
-	i = 0;
-	st.pattern = bpf_map_lookup_elem(&desktop_patterns, &i);
-	if (!st.pattern || !st.pattern->path[0])
+	if (of_desktop(task, &l, &f))
 		return 1;
-
-	l = bpf_task_storage_get(&lineages, task, 0, 0);
-	pid_tgid = bpf_get_current_pid_tgid();
-	if (l) {
-		if (l->exempt)
-			return 1;
-		tgid = pid_tgid >> 32;
-		f = bpf_map_lookup_elem(&foreign, &tgid);
-		hash = f ? mix(l->hash, f) : l->hash;
-		if (bpf_map_lookup_elem(&desktop_allowed, &hash))
-			return 1;
-	}
-
 	w = bpf_task_storage_get(&glob_works, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!w)
 		return 1;
@@ -1409,64 +1551,10 @@ int desktop_connect(struct bpf_sock_addr *ctx)
 		goto out;
 	len = n - 1;
 	// The socket for sandboxed clients itself is where it is sent.
-	if (len >= sizeof(sandbox_suffix)) {
-		bool same = true;
-
-		for (i = 0; i < sizeof(sandbox_suffix); i++)
-			if (w->path[(len - sizeof(sandbox_suffix) + i) & (PATH_BUF - 1)] != sandbox_suffix[i])
-				same = false;
-		if (same)
-			goto out;
-	}
-	for (i = 0; i < PATTERNS; i++) {
-		__u32 k = i;
-
-		st.pattern = bpf_map_lookup_elem(&desktop_patterns, &k);
-		if (!st.pattern || !st.pattern->path[0])
-			break;
-		st.w = w;
-		w->p = 0;
-		w->t = 0;
-		w->star = 0;
-		w->star_p = 0;
-		w->star_t = 0;
-		w->matched = 0;
-		bpf_loop(PATH_BUF * PATH_BUF, glob_step, &st, 0);
-		if (w->matched) {
-			is = true;
-			break;
-		}
-	}
-	if (!is)
+	if (ends_sandbox(w, len) || !matches(w))
 		goto out;
 
-	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-	if (e) {
-		e->type = EVENT_ACCESS;
-		e->op = OP_CONNECT;
-		e->pid = pid_tgid >> 32;
-		e->tid = (__u32)pid_tgid;
-		e->uid = (__u32)bpf_get_current_uid_gid();
-		e->rule = RULE_DESKTOP;
-		e->want = 0;
-		e->flags = enforcing ? ACCESS_DENIED : 0;
-		__builtin_memset(&e->target, 0, sizeof(e->target));
-		bpf_get_current_comm(e->comm, sizeof(e->comm));
-		__builtin_memcpy(e->name, w->path, sizeof(e->name));
-		e->name[sizeof(e->name) - 1] = 0;
-		if (l) {
-			__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
-			if (f) {
-				struct link link = *f;
-
-				append(&e->lineage, &link);
-			}
-		} else {
-			__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
-			e->flags |= ACCESS_UNTRACKED;
-		}
-		bpf_ringbuf_submit(e, 0);
-	}
+	report_desktop(task, OP_CONNECT, l, f, w->path);
 	if (enforcing) {
 		// A path too long to add to cannot be connected to at all.
 		if (len + sizeof(sandbox_suffix) >= SUN_PATH) {
@@ -1481,4 +1569,114 @@ int desktop_connect(struct bpf_sock_addr *ctx)
 out:
 	bpf_task_storage_delete(&glob_works, task);
 	return verdict;
+}
+
+// A socket that a program of the desktop listens on is for the desktop, as
+// the one is that a panel makes for its applets to reach the compositor by.
+// Not the socket for sandboxed clients, which is for everything else.
+SEC("fentry/security_socket_listen")
+int BPF_PROG(on_listen, struct socket *sock)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct sock *sk = sock->sk;
+	struct glob_work *w;
+	struct lineage *l;
+	struct link *f;
+	bool sandbox;
+	__u32 *kind;
+
+	if (!sk || sk->__sk_common.skc_family != AF_UNIX || !desktop_on())
+		return 0;
+	if (!of_desktop(task, &l, &f) || (l && l->exempt))
+		return 0;
+	w = bpf_task_storage_get(&glob_works, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!w)
+		return 0;
+	sandbox = ends_sandbox(w, bound(w, sk));
+	bpf_task_storage_delete(&glob_works, task);
+	if (sandbox)
+		return 0;
+	kind = bpf_sk_storage_get(&desktop_socks, sk, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (kind)
+		*kind = SOCK_LISTENER;
+	return 0;
+}
+
+// A connection to the compositor, or to a socket that is for the desktop,
+// is marked as it is made, for desktop_use.
+SEC("fentry/security_unix_stream_connect")
+int BPF_PROG(on_unix_connect, struct sock *sock, struct sock *other)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct glob_work *w;
+	__u32 *kind, len;
+	bool is;
+
+	if (!sock || !other || !desktop_on())
+		return 0;
+	kind = bpf_sk_storage_get(&desktop_socks, other, 0, 0);
+	is = kind && *kind == SOCK_LISTENER;
+	if (!is) {
+		w = bpf_task_storage_get(&glob_works, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+		if (!w)
+			return 0;
+		len = bound(w, other);
+		is = len && !ends_sandbox(w, len) && matches(w);
+		bpf_task_storage_delete(&glob_works, task);
+	}
+	if (!is)
+		return 0;
+	kind = bpf_sk_storage_get(&desktop_socks, sock, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (kind)
+		*kind = SOCK_CONNECTION;
+	return 0;
+}
+
+// desktop_use reports whether the current process must be refused the use
+// of sock: it is a connection of the desktop's, and the process is not of
+// the desktop.
+static __always_inline bool desktop_use(struct socket *sock)
+{
+	struct task_struct *task;
+	struct sock *sk = sock->sk;
+	struct lineage *l;
+	struct link *f;
+	__u32 *kind;
+
+	if (!sk || sk->__sk_common.skc_family != AF_UNIX)
+		return false;
+	kind = bpf_sk_storage_get(&desktop_socks, sk, 0, 0);
+	if (!kind || *kind != SOCK_CONNECTION)
+		return false;
+	task = bpf_get_current_task_btf();
+	if (of_desktop(task, &l, &f))
+		return false;
+	report_desktop(task, OP_USE, l, f, 0);
+	return enforcing;
+}
+
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(lsm_socket_sendmsg, struct socket *sock)
+{
+	return desktop_use(sock) ? -EPERM : 0;
+}
+
+SEC("fentry/security_socket_sendmsg")
+int BPF_PROG(audit_socket_sendmsg, struct socket *sock)
+{
+	desktop_use(sock);
+	return 0;
+}
+
+SEC("lsm/socket_recvmsg")
+int BPF_PROG(lsm_socket_recvmsg, struct socket *sock)
+{
+	return desktop_use(sock) ? -EPERM : 0;
+}
+
+SEC("fentry/security_socket_recvmsg")
+int BPF_PROG(audit_socket_recvmsg, struct socket *sock)
+{
+	desktop_use(sock);
+	return 0;
 }

@@ -41,11 +41,13 @@ const (
 	accessDenied    = 2
 )
 
-var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect"}
+var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect", 6: "use"}
 
 // ruleDesktop is the rule of a report that is not of a rule of the policy,
 // but of a connection to a socket of the desktop.
 const ruleDesktop = 0xffffffff
+
+const opConnect = 5
 
 // reportKey is what makes two reports the same, so that a program which
 // reads a guarded file in a loop is reported once in a while.
@@ -220,7 +222,7 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 	if e.Flags&accessDenied != 0 {
 		verdict = "refused"
 	}
-	if e.Rule == ruleDesktop {
+	if e.Rule == ruleDesktop && e.Op == opConnect {
 		// It is connected, to the socket for sandboxed clients.
 		verdict = strings.NewReplacer("would refuse", "would sandbox", "refused", "sandboxed").Replace(verdict)
 	}
