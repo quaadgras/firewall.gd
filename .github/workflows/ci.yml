@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tests are kept apart from the source, in a private repository, and
+      # are checked out over it, as vm/Readme.md says.
+      - uses: actions/checkout@v4
+        with:
+          repository: quaadgras/firewall.gd-tests
+          ssh-key: ${{ secrets.TESTS_DEPLOY_KEY }}
+          path: .tests-src
+
+      - name: overlay the tests
+        run: |
+          rsync -a --exclude='-' .tests-src/ ./
+          rm -rf .tests-src
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # A kernel without BPF LSM, or without qemu, would make the tests skip
+      # rather than fail, and a skip is a green run that tested nothing. The
+      # tests fail under CI when they cannot run, and this checks that the
+      # kernel they would boot has what they need.
+      - name: the kernel has BPF LSM
+        run: grep -x 'CONFIG_BPF_LSM=y' "/boot/config-$(uname -r)"
+
+      - name: qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+          # The kernel is only readable by root, and the tests boot it.
+          sudo chmod a+r "/boot/vmlinuz-$(uname -r)"
+
+      - run: go vet ./...
+
+      - run: go test -count=1 -v ./...
+
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang --version
+
+      # The .o is committed, so what is generated has to be what is there.
+      - run: go generate ./...
+
+      - name: the committed object is what the source makes
+        run: git diff --exit-code -- internal/guard/
