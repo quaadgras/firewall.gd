@@ -22,6 +22,8 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define WANT_READ 1  // same bits as FMODE_READ
 #define WANT_WRITE 2 // same bits as FMODE_WRITE
+#define WANT_PIN 4   // the name itself is made, removed, moved or replaced
+#define NAME_LEN 64  // a name that is guarded is shorter than this, by two
 
 #define EPERM 1
 
@@ -261,8 +263,15 @@ enum access_op {
 	OP_CREATE = 4,
 	OP_CONNECT = 5,
 	OP_USE = 6,
+	OP_MKDIR = 7,
+	OP_RMDIR = 8,
+	OP_SYMLINK = 9,
+	OP_LINK = 10,
+	OP_MKNOD = 11,
+	OP_CHANGE = 12,
 };
 
+#define RULE_PATH 0xfffffffeU // not a rule of the policy: a directory that leads to what one guards
 #define RULE_DESKTOP 0xffffffffU // not a rule of the policy: the desktop's sockets
 
 enum access_flag {
@@ -340,6 +349,23 @@ struct {
 	__type(key, struct exe_id);
 	__type(value, struct rule);
 } protected SEC(".maps");
+
+// Names that are guarded in a directory, whatever is there by that name, or
+// nothing: a file that does not exist yet cannot be made by a program that
+// could not write it. With WANT_PIN in its mask, the name is of a directory
+// that leads to something guarded, and nothing but an exempt lineage can
+// move it away, remove it, or put something else in its place.
+struct name_key {
+	struct exe_id dir;
+	char name[NAME_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct name_key);
+	__type(value, struct rule);
+} names SEC(".maps");
 
 // (rule, lineage hash) pairs that may pass.
 struct {
@@ -758,6 +784,17 @@ static __always_inline void append(struct lineage *l, const struct link *link)
 	l->hash = mix(l->hash, link);
 }
 
+// again reports whether link is the last of l.
+static __always_inline bool again(struct lineage *l, const struct link *link)
+{
+	struct link *last;
+
+	if (!l->depth)
+		return false;
+	last = &l->chain[(l->depth - 1) & (MAX_CHAIN - 1)];
+	return last->exe.ino == link->exe.ino && last->exe.dev == link->exe.dev && last->args == link->args;
+}
+
 // in_execve reports whether task is in the middle of an exec. The field is a
 // bit, and where it is depends on the kernel.
 static __always_inline bool in_execve(struct task_struct *task)
@@ -1027,7 +1064,10 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 			l->seeded = 0;
 			l->exempt = 0;
 			l->reset = 1;
-		} else {
+		} else if (!again(l, &link) || bpf_map_lookup_elem(&resets, &link)) {
+			// A program that execs itself, with the arguments that
+			// it had if they are counted, is what it was: but not a
+			// reset point, which was just found not to be one now.
 			append(l, &link);
 		}
 		// Once exempt, so is everything that is started from here.
@@ -1079,9 +1119,11 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	struct rule *r = 0;
 	struct link *f = 0;
 	struct lineage *l;
+	struct name_key nk;
 	struct exe_id id;
 	__u64 pid_tgid;
 	__u32 rule, tgid;
+	bool pinned = false;
 	int i;
 
 	if (!d || !want)
@@ -1097,11 +1139,27 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 		parent = d->d_parent;
 		if (!parent || parent == d)
 			break;
+		if (ident(parent->d_inode, &nk.dir)) {
+			__builtin_memset(nk.name, 0, sizeof(nk.name));
+			bpf_probe_read_kernel_str(nk.name, sizeof(nk.name), d->d_name.name);
+			r = bpf_map_lookup_elem(&names, &nk);
+			if (r) {
+				// Only the name that the access is of can be pinned:
+				// what is under it is not guarded by that.
+				if (i == 0 && (r->mask & want & WANT_PIN)) {
+					pinned = true;
+					break;
+				}
+				if (r->mask & want & (WANT_READ | WANT_WRITE))
+					break;
+			}
+			r = 0;
+		}
 		d = parent;
 	}
 	if (!r)
 		return false;
-	rule = r->id;
+	rule = pinned ? RULE_PATH : r->id;
 
 	l = bpf_task_storage_get(&lineages, bpf_get_current_task_btf(), 0, 0);
 	if (l) {
@@ -1126,7 +1184,7 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	e->tid = (__u32)pid_tgid;
 	e->uid = (__u32)bpf_get_current_uid_gid();
 	e->rule = rule;
-	e->want = want;
+	e->want = want & (WANT_READ | WANT_WRITE);
 	e->flags = enforcing ? ACCESS_DENIED : 0;
 	if (!ident(first->d_inode, &e->target))
 		__builtin_memset(&e->target, 0, sizeof(e->target));
@@ -1204,13 +1262,13 @@ int BPF_PROG(audit_file_open, struct file *file)
 SEC("lsm/inode_unlink")
 int BPF_PROG(lsm_inode_unlink, struct inode *dir, struct dentry *dentry)
 {
-	return check(dentry, WANT_WRITE, OP_UNLINK) ? -EPERM : 0;
+	return check(dentry, WANT_WRITE | WANT_PIN, OP_UNLINK) ? -EPERM : 0;
 }
 
 SEC("fentry/security_inode_unlink")
 int BPF_PROG(audit_inode_unlink, struct inode *dir, struct dentry *dentry)
 {
-	check(dentry, WANT_WRITE, OP_UNLINK);
+	check(dentry, WANT_WRITE | WANT_PIN, OP_UNLINK);
 	return 0;
 }
 
@@ -1218,9 +1276,9 @@ SEC("lsm/inode_rename")
 int BPF_PROG(lsm_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 	     struct inode *new_dir, struct dentry *new_dentry)
 {
-	if (check(old_dentry, WANT_WRITE, OP_RENAME))
+	if (check(old_dentry, WANT_WRITE | WANT_PIN, OP_RENAME))
 		return -EPERM;
-	if (check(new_dentry, WANT_WRITE, OP_RENAME))
+	if (check(new_dentry, WANT_WRITE | WANT_PIN, OP_RENAME))
 		return -EPERM;
 	// For an exchange of two files the kernel calls this twice, which
 	// leaves both without what was said of them until the daemon next
@@ -1233,8 +1291,8 @@ SEC("fentry/security_inode_rename")
 int BPF_PROG(audit_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 	     struct inode *new_dir, struct dentry *new_dentry)
 {
-	check(old_dentry, WANT_WRITE, OP_RENAME);
-	check(new_dentry, WANT_WRITE, OP_RENAME);
+	check(old_dentry, WANT_WRITE | WANT_PIN, OP_RENAME);
+	check(new_dentry, WANT_WRITE | WANT_PIN, OP_RENAME);
 	handover(old_dentry, new_dentry);
 	return 0;
 }
@@ -1242,13 +1300,65 @@ int BPF_PROG(audit_inode_rename, struct inode *old_dir, struct dentry *old_dentr
 SEC("lsm/inode_create")
 int BPF_PROG(lsm_inode_create, struct inode *dir, struct dentry *dentry)
 {
-	return check(dentry, WANT_WRITE, OP_CREATE) ? -EPERM : 0;
+	return check(dentry, WANT_WRITE | WANT_PIN, OP_CREATE) ? -EPERM : 0;
 }
 
 SEC("fentry/security_inode_create")
 int BPF_PROG(audit_inode_create, struct inode *dir, struct dentry *dentry)
 {
-	check(dentry, WANT_WRITE, OP_CREATE);
+	check(dentry, WANT_WRITE | WANT_PIN, OP_CREATE);
+	return 0;
+}
+
+// The other ways that a name comes to be, or to be of something else, and
+// that a file is changed without being opened.
+#define STRUCTURAL(hook, op, ...)                                      \
+	SEC("lsm/" #hook)                                              \
+	int BPF_PROG(lsm_##hook, __VA_ARGS__)                          \
+	{                                                              \
+		return check(dentry, WANT_WRITE | WANT_PIN, op) ? -EPERM : 0; \
+	}                                                              \
+	SEC("fentry/security_" #hook)                                  \
+	int BPF_PROG(audit_##hook, __VA_ARGS__)                        \
+	{                                                              \
+		check(dentry, WANT_WRITE | WANT_PIN, op);              \
+		return 0;                                              \
+	}
+
+STRUCTURAL(inode_mkdir, OP_MKDIR, struct inode *dir, struct dentry *dentry)
+STRUCTURAL(inode_rmdir, OP_RMDIR, struct inode *dir, struct dentry *dentry)
+STRUCTURAL(inode_symlink, OP_SYMLINK, struct inode *dir, struct dentry *dentry)
+STRUCTURAL(inode_mknod, OP_MKNOD, struct inode *dir, struct dentry *dentry)
+
+// Another name for a guarded file would be a way around the directory that
+// guards it, so it is made only by what could both read and write the file.
+SEC("lsm/inode_link")
+int BPF_PROG(lsm_inode_link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
+{
+	if (check(old_dentry, WANT_READ | WANT_WRITE, OP_LINK))
+		return -EPERM;
+	return check(new_dentry, WANT_WRITE | WANT_PIN, OP_LINK) ? -EPERM : 0;
+}
+
+SEC("fentry/security_inode_link")
+int BPF_PROG(audit_inode_link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
+{
+	check(old_dentry, WANT_READ | WANT_WRITE, OP_LINK);
+	check(new_dentry, WANT_WRITE | WANT_PIN, OP_LINK);
+	return 0;
+}
+
+// Its length, mode, owner and times.
+SEC("lsm/inode_setattr")
+int BPF_PROG(lsm_inode_setattr, void *idmap, struct dentry *dentry)
+{
+	return check(dentry, WANT_WRITE, OP_CHANGE) ? -EPERM : 0;
+}
+
+SEC("fentry/security_inode_setattr")
+int BPF_PROG(audit_inode_setattr, void *idmap, struct dentry *dentry)
+{
+	check(dentry, WANT_WRITE, OP_CHANGE);
 	return 0;
 }
 

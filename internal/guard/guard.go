@@ -62,7 +62,7 @@ type guard struct {
 
 	lineages, protected, allowed, countedMap, exemptMap, identityMap *ebpf.Map
 	anchorsMap, resetsMap, envExceptMap, referenceMap, foreignMap    *ebpf.Map
-	descriptorsMap                                                   *ebpf.Map
+	descriptorsMap, entries                                          *ebpf.Map
 
 	desktopPatternsMap, desktopAllowedMap *ebpf.Map
 
@@ -188,6 +188,7 @@ func Run(ctx context.Context, opts Options) error {
 	defer coll.Close()
 	g.lineages = coll.Maps[bpfMapLineages]
 	g.protected = coll.Maps[bpfMapProtected]
+	g.entries = coll.Maps[bpfMapNames]
 	g.allowed = coll.Maps[bpfMapAllowed]
 	g.countedMap = coll.Maps[bpfMapCounted]
 	g.exemptMap = coll.Maps[bpfMapExempt]
@@ -401,6 +402,17 @@ func (g *guard) sync(guarding bool) error {
 	same := func(r bpfRule) bpfRule { return r }
 	if err := putMap(g.protected, files(c), same); err != nil {
 		return fmt.Errorf("updating guarded files: %w", err)
+	}
+	entries := make(map[bpfNameKey]bpfRule, len(c.Entries))
+	for e, t := range c.Entries {
+		k := bpfNameKey{Dir: bpfExeId{Ino: e.Dir.Ino, Dev: e.Dir.Dev}}
+		for i := range len(e.Name) {
+			k.Name[i] = int8(e.Name[i])
+		}
+		entries[k] = bpfRule{Id: t.Rule, Mask: t.Mask}
+	}
+	if err := syncMap(g.entries, entries, same); err != nil {
+		return fmt.Errorf("updating guarded names: %w", err)
 	}
 	again := g.policy.Compile(g.seed, g.argsKey, g.identify)
 	if err := syncMap(g.protected, files(again), same); err != nil {

@@ -41,11 +41,15 @@ const (
 	accessDenied    = 2
 )
 
-var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect", 6: "use"}
+var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect", 6: "use", 7: "mkdir", 8: "rmdir", 9: "symlink", 10: "link", 11: "mknod", 12: "change"}
 
 // ruleDesktop is the rule of a report that is not of a rule of the policy,
 // but of a connection to a socket of the desktop.
 const ruleDesktop = 0xffffffff
+
+// rulePath is the rule of a report of a directory that leads to something
+// guarded, which is not moved away or replaced.
+const rulePath = 0xfffffffe
 
 const opConnect = 5
 
@@ -212,6 +216,8 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 	rule := fmt.Sprint(e.Rule)
 	if e.Rule == ruleDesktop {
 		rule = "desktop"
+	} else if e.Rule == rulePath {
+		rule = "path"
 	} else if int(e.Rule) < len(g.policy.Rules) {
 		rule = g.policy.Rules[e.Rule].Name
 	}

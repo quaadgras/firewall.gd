@@ -19,6 +19,9 @@ import (
 const (
 	Read  = 1
 	Write = 2
+	// Pin is in the mask of a name that leads to something guarded: the
+	// name is not made, removed, moved or replaced.
+	Pin = 4
 )
 
 // Policy is the whole policy file.
@@ -243,6 +246,11 @@ func (p *Policy) validate() error {
 			if !filepath.IsAbs(path) {
 				return fmt.Errorf("rule %q: path %q is not absolute", r.Name, path)
 			}
+			for _, part := range strings.Split(filepath.Clean(path), "/") {
+				if len(part) > MaxName {
+					return fmt.Errorf("rule %q: path %q: %q is longer than the %d bytes that a guarded name can be", r.Name, path, part, MaxName)
+				}
+			}
 		}
 		if _, err := r.mask(); err != nil {
 			return fmt.Errorf("rule %q: %w", r.Name, err)
@@ -328,6 +336,15 @@ func (r *Rule) mask() (uint32, error) {
 	return mask, nil
 }
 
+// MaxName is the longest part of a path that can be guarded by its name.
+const MaxName = 62
+
+// Entry is a name in a directory.
+type Entry struct {
+	Dir  lineage.ID
+	Name string
+}
+
 // Target is what guards one file or directory.
 type Target struct {
 	Rule uint32 // index into Policy.Rules
@@ -343,7 +360,12 @@ type Allowed struct {
 // Compiled is a policy resolved against the files that exist now.
 type Compiled struct {
 	Protected map[lineage.ID]Target
-	Allowed   map[Allowed]struct{}
+	// Entries has the names that are guarded where they are, whether or
+	// not anything has the name: the last part of every guarded path, or
+	// the first part of it that does not exist. With Pin in its mask an
+	// entry is a directory on the way to a guarded path.
+	Entries map[Entry]Target
+	Allowed map[Allowed]struct{}
 	// Counted has the executables whose arguments are counted, as they are
 	// in a lineage, and how many.
 	Counted map[lineage.ID]uint32
@@ -391,6 +413,7 @@ func FileIdentity(path string) (lineage.ID, error) {
 func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 	c := &Compiled{
 		Protected:      make(map[lineage.ID]Target),
+		Entries:        make(map[Entry]Target),
 		Allowed:        make(map[Allowed]struct{}),
 		Counted:        make(map[lineage.ID]uint32),
 		Exempt:         make(map[uint64]struct{}),
@@ -500,9 +523,12 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		where := fmt.Sprintf("rule %q", r.Name)
 		mask, _ := r.mask()
 		for _, path := range r.Paths {
+			path = filepath.Clean(path)
+			c.entries(path, uint32(i), mask, func(format string, args ...any) {
+				warn(where+": "+format, args...)
+			})
 			id, err := lineage.Stat(path)
 			if err != nil {
-				warn("%s: %v: not guarded until it exists", where, err)
 				continue
 			}
 			if prev, ok := c.Protected[id]; ok && prev.Rule != uint32(i) {
@@ -527,4 +553,61 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		}
 	}
 	return c
+}
+
+// entries guards path by its names: the last, or the first of something
+// that does not exist, and pins the directories before it. And the same for
+// where the path leads, if a part of it is a symbolic link.
+func (c *Compiled) entries(path string, rule, mask uint32, warn func(string, ...any)) {
+	c.entriesOf(path, rule, mask, warn)
+	// The longest part of the path that exists is where its links lead.
+	rest := ""
+	for at := path; at != "/"; at = filepath.Dir(at) {
+		if real, err := filepath.EvalSymlinks(at); err == nil {
+			if real = filepath.Join(real, rest); real != path {
+				c.entriesOf(real, rule, mask, warn)
+			}
+			return
+		}
+		rest = filepath.Join(filepath.Base(at), rest)
+	}
+}
+
+func (c *Compiled) entriesOf(path string, rule, mask uint32, warn func(string, ...any)) {
+	if path == "/" {
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	dir := "/"
+	for i, part := range parts {
+		if len(part) > MaxName {
+			warn("%s: %q is too long a name to guard", path, part)
+			return
+		}
+		id, err := lineage.Stat(dir)
+		if err != nil {
+			warn("%v: %s is not guarded", err, path)
+			return
+		}
+		entry := Entry{Dir: id, Name: part}
+		t := c.Entries[entry]
+		next := filepath.Join(dir, part)
+		_, err = os.Lstat(next)
+		if last := i == len(parts)-1; last || err != nil {
+			if !last {
+				warn("%s does not exist: nothing can be made at %s but by the lineages allowed", path, next)
+			}
+			if t.Mask&(Read|Write) != 0 && t.Rule != rule {
+				warn("%s is already guarded by another rule, which wins", next)
+				return
+			}
+			t.Rule = rule
+			t.Mask |= mask
+			c.Entries[entry] = t
+			return
+		}
+		t.Mask |= Pin
+		c.Entries[entry] = t
+		dir = next
+	}
 }

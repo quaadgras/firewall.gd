@@ -91,6 +91,7 @@ func check(args []string) error {
 		fmt.Println("warning:", w)
 	}
 	fmt.Printf("%d rules guard %d files and directories, and allow %d lineages\n", len(p.Rules), len(c.Protected), len(c.Allowed))
+	fmt.Printf("%d names are guarded or lead to what is\n", len(c.Entries))
 	if len(c.Exempt) > 0 {
 		fmt.Printf("%d lineages are exempt from every rule\n", len(c.Exempt))
 	}

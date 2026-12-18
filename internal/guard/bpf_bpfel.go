@@ -128,6 +128,12 @@ type bpfLink struct {
 	Args uint64
 }
 
+type bpfNameKey struct {
+	_    structs.HostLayout
+	Dir  bpfExeId
+	Name [64]int8
+}
+
 type bpfRule struct {
 	_    structs.HostLayout
 	Id   uint32
@@ -163,6 +169,7 @@ const (
 	bpfMapGlobWorks               = "glob_works"
 	bpfMapIdentities              = "identities"
 	bpfMapLineages                = "lineages"
+	bpfMapNames                   = "names"
 	bpfMapProtected               = "protected"
 	bpfMapReference               = "reference"
 	bpfMapResets                  = "resets"
@@ -170,7 +177,13 @@ const (
 	bpfMapSeen                    = "seen"
 	bpfProgAuditFileOpen          = "audit_file_open"
 	bpfProgAuditInodeCreate       = "audit_inode_create"
+	bpfProgAuditInodeLink         = "audit_inode_link"
+	bpfProgAuditInodeMkdir        = "audit_inode_mkdir"
+	bpfProgAuditInodeMknod        = "audit_inode_mknod"
 	bpfProgAuditInodeRename       = "audit_inode_rename"
+	bpfProgAuditInodeRmdir        = "audit_inode_rmdir"
+	bpfProgAuditInodeSetattr      = "audit_inode_setattr"
+	bpfProgAuditInodeSymlink      = "audit_inode_symlink"
 	bpfProgAuditInodeUnlink       = "audit_inode_unlink"
 	bpfProgAuditPtraceAccessCheck = "audit_ptrace_access_check"
 	bpfProgAuditPtraceTraceme     = "audit_ptrace_traceme"
@@ -179,7 +192,13 @@ const (
 	bpfProgDesktopConnect         = "desktop_connect"
 	bpfProgLsmFileOpen            = "lsm_file_open"
 	bpfProgLsmInodeCreate         = "lsm_inode_create"
+	bpfProgLsmInodeLink           = "lsm_inode_link"
+	bpfProgLsmInodeMkdir          = "lsm_inode_mkdir"
+	bpfProgLsmInodeMknod          = "lsm_inode_mknod"
 	bpfProgLsmInodeRename         = "lsm_inode_rename"
+	bpfProgLsmInodeRmdir          = "lsm_inode_rmdir"
+	bpfProgLsmInodeSetattr        = "lsm_inode_setattr"
+	bpfProgLsmInodeSymlink        = "lsm_inode_symlink"
 	bpfProgLsmInodeUnlink         = "lsm_inode_unlink"
 	bpfProgLsmPtraceAccessCheck   = "lsm_ptrace_access_check"
 	bpfProgLsmPtraceTraceme       = "lsm_ptrace_traceme"
@@ -249,7 +268,13 @@ type bpfSpecs struct {
 type bpfProgramSpecs struct {
 	AuditFileOpen          *ebpf.ProgramSpec `ebpf:"audit_file_open"`
 	AuditInodeCreate       *ebpf.ProgramSpec `ebpf:"audit_inode_create"`
+	AuditInodeLink         *ebpf.ProgramSpec `ebpf:"audit_inode_link"`
+	AuditInodeMkdir        *ebpf.ProgramSpec `ebpf:"audit_inode_mkdir"`
+	AuditInodeMknod        *ebpf.ProgramSpec `ebpf:"audit_inode_mknod"`
 	AuditInodeRename       *ebpf.ProgramSpec `ebpf:"audit_inode_rename"`
+	AuditInodeRmdir        *ebpf.ProgramSpec `ebpf:"audit_inode_rmdir"`
+	AuditInodeSetattr      *ebpf.ProgramSpec `ebpf:"audit_inode_setattr"`
+	AuditInodeSymlink      *ebpf.ProgramSpec `ebpf:"audit_inode_symlink"`
 	AuditInodeUnlink       *ebpf.ProgramSpec `ebpf:"audit_inode_unlink"`
 	AuditPtraceAccessCheck *ebpf.ProgramSpec `ebpf:"audit_ptrace_access_check"`
 	AuditPtraceTraceme     *ebpf.ProgramSpec `ebpf:"audit_ptrace_traceme"`
@@ -258,7 +283,13 @@ type bpfProgramSpecs struct {
 	DesktopConnect         *ebpf.ProgramSpec `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.ProgramSpec `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.ProgramSpec `ebpf:"lsm_inode_create"`
+	LsmInodeLink           *ebpf.ProgramSpec `ebpf:"lsm_inode_link"`
+	LsmInodeMkdir          *ebpf.ProgramSpec `ebpf:"lsm_inode_mkdir"`
+	LsmInodeMknod          *ebpf.ProgramSpec `ebpf:"lsm_inode_mknod"`
 	LsmInodeRename         *ebpf.ProgramSpec `ebpf:"lsm_inode_rename"`
+	LsmInodeRmdir          *ebpf.ProgramSpec `ebpf:"lsm_inode_rmdir"`
+	LsmInodeSetattr        *ebpf.ProgramSpec `ebpf:"lsm_inode_setattr"`
+	LsmInodeSymlink        *ebpf.ProgramSpec `ebpf:"lsm_inode_symlink"`
 	LsmInodeUnlink         *ebpf.ProgramSpec `ebpf:"lsm_inode_unlink"`
 	LsmPtraceAccessCheck   *ebpf.ProgramSpec `ebpf:"lsm_ptrace_access_check"`
 	LsmPtraceTraceme       *ebpf.ProgramSpec `ebpf:"lsm_ptrace_traceme"`
@@ -292,6 +323,7 @@ type bpfMapSpecs struct {
 	GlobWorks       *ebpf.MapSpec `ebpf:"glob_works"`
 	Identities      *ebpf.MapSpec `ebpf:"identities"`
 	Lineages        *ebpf.MapSpec `ebpf:"lineages"`
+	Names           *ebpf.MapSpec `ebpf:"names"`
 	Protected       *ebpf.MapSpec `ebpf:"protected"`
 	Reference       *ebpf.MapSpec `ebpf:"reference"`
 	Resets          *ebpf.MapSpec `ebpf:"resets"`
@@ -351,6 +383,7 @@ type bpfMaps struct {
 	GlobWorks       *ebpf.Map `ebpf:"glob_works"`
 	Identities      *ebpf.Map `ebpf:"identities"`
 	Lineages        *ebpf.Map `ebpf:"lineages"`
+	Names           *ebpf.Map `ebpf:"names"`
 	Protected       *ebpf.Map `ebpf:"protected"`
 	Reference       *ebpf.Map `ebpf:"reference"`
 	Resets          *ebpf.Map `ebpf:"resets"`
@@ -375,6 +408,7 @@ func (m *bpfMaps) Close() error {
 		m.GlobWorks,
 		m.Identities,
 		m.Lineages,
+		m.Names,
 		m.Protected,
 		m.Reference,
 		m.Resets,
@@ -406,7 +440,13 @@ type bpfVariables struct {
 type bpfPrograms struct {
 	AuditFileOpen          *ebpf.Program `ebpf:"audit_file_open"`
 	AuditInodeCreate       *ebpf.Program `ebpf:"audit_inode_create"`
+	AuditInodeLink         *ebpf.Program `ebpf:"audit_inode_link"`
+	AuditInodeMkdir        *ebpf.Program `ebpf:"audit_inode_mkdir"`
+	AuditInodeMknod        *ebpf.Program `ebpf:"audit_inode_mknod"`
 	AuditInodeRename       *ebpf.Program `ebpf:"audit_inode_rename"`
+	AuditInodeRmdir        *ebpf.Program `ebpf:"audit_inode_rmdir"`
+	AuditInodeSetattr      *ebpf.Program `ebpf:"audit_inode_setattr"`
+	AuditInodeSymlink      *ebpf.Program `ebpf:"audit_inode_symlink"`
 	AuditInodeUnlink       *ebpf.Program `ebpf:"audit_inode_unlink"`
 	AuditPtraceAccessCheck *ebpf.Program `ebpf:"audit_ptrace_access_check"`
 	AuditPtraceTraceme     *ebpf.Program `ebpf:"audit_ptrace_traceme"`
@@ -415,7 +455,13 @@ type bpfPrograms struct {
 	DesktopConnect         *ebpf.Program `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.Program `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.Program `ebpf:"lsm_inode_create"`
+	LsmInodeLink           *ebpf.Program `ebpf:"lsm_inode_link"`
+	LsmInodeMkdir          *ebpf.Program `ebpf:"lsm_inode_mkdir"`
+	LsmInodeMknod          *ebpf.Program `ebpf:"lsm_inode_mknod"`
 	LsmInodeRename         *ebpf.Program `ebpf:"lsm_inode_rename"`
+	LsmInodeRmdir          *ebpf.Program `ebpf:"lsm_inode_rmdir"`
+	LsmInodeSetattr        *ebpf.Program `ebpf:"lsm_inode_setattr"`
+	LsmInodeSymlink        *ebpf.Program `ebpf:"lsm_inode_symlink"`
 	LsmInodeUnlink         *ebpf.Program `ebpf:"lsm_inode_unlink"`
 	LsmPtraceAccessCheck   *ebpf.Program `ebpf:"lsm_ptrace_access_check"`
 	LsmPtraceTraceme       *ebpf.Program `ebpf:"lsm_ptrace_traceme"`
@@ -434,7 +480,13 @@ func (p *bpfPrograms) Close() error {
 	return _BpfClose(
 		p.AuditFileOpen,
 		p.AuditInodeCreate,
+		p.AuditInodeLink,
+		p.AuditInodeMkdir,
+		p.AuditInodeMknod,
 		p.AuditInodeRename,
+		p.AuditInodeRmdir,
+		p.AuditInodeSetattr,
+		p.AuditInodeSymlink,
 		p.AuditInodeUnlink,
 		p.AuditPtraceAccessCheck,
 		p.AuditPtraceTraceme,
@@ -443,7 +495,13 @@ func (p *bpfPrograms) Close() error {
 		p.DesktopConnect,
 		p.LsmFileOpen,
 		p.LsmInodeCreate,
+		p.LsmInodeLink,
+		p.LsmInodeMkdir,
+		p.LsmInodeMknod,
 		p.LsmInodeRename,
+		p.LsmInodeRmdir,
+		p.LsmInodeSetattr,
+		p.LsmInodeSymlink,
 		p.LsmInodeUnlink,
 		p.LsmPtraceAccessCheck,
 		p.LsmPtraceTraceme,
