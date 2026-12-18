@@ -37,6 +37,13 @@ type reportKey struct {
 
 const reportEvery = 10 * time.Second
 
+// argText is the counted arguments behind a hash of them, to show in
+// reports. cut says that they did not all fit in what the kernel reads.
+type argText struct {
+	args []string
+	cut  bool
+}
+
 // read reports what the kernel side sends until reader is closed.
 func (g *guard) read(reader *ringbuf.Reader) {
 	for {
@@ -66,9 +73,22 @@ func (g *guard) read(reader *ringbuf.Reader) {
 	}
 }
 
-// onExec learns the name of an executable.
+// onExec learns the name of an executable, and its counted arguments.
 func (g *guard) onExec(e *bpfExecEvent) {
-	id := lineage.ID{Dev: e.Exe.Dev, Ino: e.Exe.Ino}
+	id := lineage.ID{Dev: e.Link.Exe.Dev, Ino: e.Link.Exe.Ino}
+	if e.ArgsCounted > 0 {
+		window := make([]byte, min(int(e.ArgsLen), len(e.Args)))
+		for i := range window {
+			window[i] = byte(e.Args[i])
+		}
+		args, cut := lineage.CountedArgs(window, int(e.ArgsTotal), int(e.ArgsCounted))
+		g.mu.Lock()
+		if len(g.args) > 65536 {
+			clear(g.args)
+		}
+		g.args[lineage.Link{Exe: id, Args: e.Link.Args}] = argText{args, cut}
+		g.mu.Unlock()
+	}
 	given := cstring(e.Filename[:])
 	// The name as it was given to exec can be relative to a directory that
 	// is not known here, so a name is kept only if it leads to the file.
@@ -117,15 +137,30 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 	}
 	depth := int(e.Lineage.Depth)
 	kept := min(depth, lineage.MaxChain)
-	chain := make([]string, 0, kept)
+	// The lineage is reported as the policy would allow it: a path, or a
+	// list of a path and the arguments that are counted for it.
+	chain := make([]any, 0, kept)
 	for i := depth - kept; i < depth; i++ {
-		id := e.Lineage.Chain[i%lineage.MaxChain]
-		lid := lineage.ID{Dev: id.Dev, Ino: id.Ino}
-		if path, ok := g.names[lid]; ok {
-			chain = append(chain, path)
-		} else {
-			chain = append(chain, "?"+lid.String())
+		l := e.Lineage.Chain[i%lineage.MaxChain]
+		link := lineage.Link{Exe: lineage.ID{Dev: l.Exe.Dev, Ino: l.Exe.Ino}, Args: l.Args}
+		path, ok := g.names[link.Exe]
+		if !ok {
+			path = "?" + link.Exe.String()
 		}
+		if link.Args == 0 {
+			chain = append(chain, path)
+			continue
+		}
+		with := []string{path}
+		if text, ok := g.args[link]; !ok {
+			with = append(with, "?")
+		} else {
+			with = append(with, text.args...)
+			if text.cut {
+				with = append(with, "…")
+			}
+		}
+		chain = append(chain, with)
 	}
 	rule := fmt.Sprint(e.Rule)
 	if int(e.Rule) < len(g.policy.Rules) {

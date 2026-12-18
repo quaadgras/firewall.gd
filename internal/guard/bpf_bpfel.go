@@ -44,11 +44,16 @@ type bpfExeId struct {
 }
 
 type bpfExecEvent struct {
-	_        structs.HostLayout
-	Type     uint32
-	Pid      uint32
-	Exe      bpfExeId
-	Filename [256]int8
+	_           structs.HostLayout
+	Type        uint32
+	Pid         uint32
+	Link        bpfLink
+	ArgsCounted uint32
+	ArgsLen     uint32
+	ArgsTotal   uint32
+	Pad         uint32
+	Filename    [256]int8
+	Args        [256]int8
 }
 
 type bpfLineage struct {
@@ -56,7 +61,13 @@ type bpfLineage struct {
 	Hash   uint64
 	Depth  uint32
 	Seeded uint32
-	Chain  [32]bpfExeId
+	Chain  [32]bpfLink
+}
+
+type bpfLink struct {
+	_    structs.HostLayout
+	Exe  bpfExeId
+	Args uint64
 }
 
 type bpfRule struct {
@@ -65,14 +76,21 @@ type bpfRule struct {
 	Mask uint32
 }
 
+type bpfWindow struct {
+	_     structs.HostLayout
+	Bytes [256]int8
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	bpfMapAllowed           = "allowed"
+	bpfMapCounted           = "counted"
 	bpfMapEvents            = "events"
 	bpfMapLineages          = "lineages"
 	bpfMapProtected         = "protected"
+	bpfMapScratch           = "scratch"
 	bpfMapSeen              = "seen"
 	bpfProgAuditFileOpen    = "audit_file_open"
 	bpfProgAuditInodeCreate = "audit_inode_create"
@@ -84,6 +102,7 @@ const (
 	bpfProgLsmInodeUnlink   = "lsm_inode_unlink"
 	bpfProgOnExec           = "on_exec"
 	bpfProgOnFork           = "on_fork"
+	bpfVarArgsKey           = "args_key"
 	bpfVarEnforcing         = "enforcing"
 	bpfVarUnusedAccessEvent = "unused_access_event"
 	bpfVarUnusedAllowKey    = "unused_allow_key"
@@ -149,9 +168,11 @@ type bpfProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfMapSpecs struct {
 	Allowed   *ebpf.MapSpec `ebpf:"allowed"`
+	Counted   *ebpf.MapSpec `ebpf:"counted"`
 	Events    *ebpf.MapSpec `ebpf:"events"`
 	Lineages  *ebpf.MapSpec `ebpf:"lineages"`
 	Protected *ebpf.MapSpec `ebpf:"protected"`
+	Scratch   *ebpf.MapSpec `ebpf:"scratch"`
 	Seen      *ebpf.MapSpec `ebpf:"seen"`
 }
 
@@ -159,6 +180,7 @@ type bpfMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfVariableSpecs struct {
+	ArgsKey           *ebpf.VariableSpec `ebpf:"args_key"`
 	Enforcing         *ebpf.VariableSpec `ebpf:"enforcing"`
 	UnusedAccessEvent *ebpf.VariableSpec `ebpf:"unused_access_event"`
 	UnusedAllowKey    *ebpf.VariableSpec `ebpf:"unused_allow_key"`
@@ -186,18 +208,22 @@ func (o *bpfObjects) Close() error {
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfMaps struct {
 	Allowed   *ebpf.Map `ebpf:"allowed"`
+	Counted   *ebpf.Map `ebpf:"counted"`
 	Events    *ebpf.Map `ebpf:"events"`
 	Lineages  *ebpf.Map `ebpf:"lineages"`
 	Protected *ebpf.Map `ebpf:"protected"`
+	Scratch   *ebpf.Map `ebpf:"scratch"`
 	Seen      *ebpf.Map `ebpf:"seen"`
 }
 
 func (m *bpfMaps) Close() error {
 	return _BpfClose(
 		m.Allowed,
+		m.Counted,
 		m.Events,
 		m.Lineages,
 		m.Protected,
+		m.Scratch,
 		m.Seen,
 	)
 }
@@ -206,6 +232,7 @@ func (m *bpfMaps) Close() error {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfVariables struct {
+	ArgsKey           *ebpf.Variable `ebpf:"args_key"`
 	Enforcing         *ebpf.Variable `ebpf:"enforcing"`
 	UnusedAccessEvent *ebpf.Variable `ebpf:"unused_access_event"`
 	UnusedAllowKey    *ebpf.Variable `ebpf:"unused_allow_key"`

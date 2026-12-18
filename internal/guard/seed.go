@@ -44,8 +44,41 @@ func (g *guard) seedTasks() (int, error) {
 
 type procInfo struct {
 	ppid int
-	exe  lineage.ID
+	link lineage.Link
 	ok   bool // has an executable (kernel threads have none)
+}
+
+// procLink returns the link that a running process is: its executable, and
+// its arguments if they are counted. The arguments are as the process shows
+// them now, which it can have changed since it was started.
+func (g *guard) procLink(pid int) (lineage.Link, error) {
+	exe := fmt.Sprintf("/proc/%d/exe", pid)
+	id, err := lineage.Stat(exe)
+	if err != nil {
+		return lineage.Link{}, err
+	}
+	link := lineage.Link{Exe: id}
+	var text *argText
+	if n, ok := g.counted[id]; ok {
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			return lineage.Link{}, err
+		}
+		args, cut := lineage.CountedArgs(cmdline, len(cmdline), int(n))
+		link.Args = lineage.HashArgs(g.argsKey, args, cut)
+		text = &argText{args, cut}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, known := g.names[id]; !known {
+		if name, err := os.Readlink(exe); err == nil {
+			g.names[id] = name
+		}
+	}
+	if text != nil {
+		g.args[link] = *text
+	}
+	return link, nil
 }
 
 func (g *guard) seedPass(done map[int]bool) (int, error) {
@@ -63,23 +96,15 @@ func (g *guard) seedPass(done map[int]bool) (int, error) {
 		if info.ppid, err = parentOf(pid); err != nil {
 			continue // it has exited
 		}
-		link := fmt.Sprintf("/proc/%d/exe", pid)
-		if info.exe, err = lineage.Stat(link); err == nil {
+		if info.link, err = g.procLink(pid); err == nil {
 			info.ok = true
-			if name, err := os.Readlink(link); err == nil {
-				g.mu.Lock()
-				if _, known := g.names[info.exe]; !known {
-					g.names[info.exe] = name
-				}
-				g.mu.Unlock()
-			}
 		}
 		procs[pid] = info
 	}
 
-	chains := make(map[int][]lineage.ID)
-	var chainOf func(pid, depth int) []lineage.ID
-	chainOf = func(pid, depth int) []lineage.ID {
+	chains := make(map[int][]lineage.Link)
+	var chainOf func(pid, depth int) []lineage.Link
+	chainOf = func(pid, depth int) []lineage.Link {
 		if chain, ok := chains[pid]; ok {
 			return chain
 		}
@@ -88,7 +113,7 @@ func (g *guard) seedPass(done map[int]bool) (int, error) {
 			return nil
 		}
 		parent := chainOf(info.ppid, depth+1)
-		chain := append(parent[:len(parent):len(parent)], info.exe)
+		chain := append(parent[:len(parent):len(parent)], info.link)
 		chains[pid] = chain
 		return chain
 	}
@@ -123,7 +148,7 @@ func (g *guard) seedPass(done map[int]bool) (int, error) {
 
 // seedTask writes chain as the lineage of one thread, unless it has one. It
 // reports whether the thread has a lineage now.
-func (g *guard) seedTask(pid, tid int, chain []lineage.ID) (bool, error) {
+func (g *guard) seedTask(pid, tid int, chain []lineage.Link) (bool, error) {
 	fd, err := unix.PidfdOpen(tid, pidfdThread)
 	if err != nil {
 		if errors.Is(err, unix.ESRCH) {
@@ -147,8 +172,8 @@ func (g *guard) seedTask(pid, tid int, chain []lineage.ID) (bool, error) {
 
 	// An exec between reading /proc and the write was not recorded by the
 	// kernel, which had nothing to add it to. Add it now.
-	now, err := lineage.Stat(fmt.Sprintf("/proc/%d/exe", pid))
-	if err == nil && now != chain[len(chain)-1] {
+	now, err := g.procLink(pid)
+	if err == nil && now.Exe != chain[len(chain)-1].Exe {
 		var current bpfLineage
 		if err := g.lineages.Lookup(&key, &current); err == nil && current.Depth == value.Depth {
 			value = g.lineageOf(append(chain[:len(chain):len(chain)], now))
@@ -161,17 +186,20 @@ func (g *guard) seedTask(pid, tid int, chain []lineage.ID) (bool, error) {
 }
 
 // lineageOf returns chain as the kernel side stores it.
-func (g *guard) lineageOf(chain []lineage.ID) bpfLineage {
+func (g *guard) lineageOf(chain []lineage.Link) bpfLineage {
 	value := bpfLineage{
 		Hash:   lineage.Fold(g.seed, chain),
 		Depth:  uint32(len(chain)),
 		Seeded: uint32(len(chain)),
 	}
-	for i, id := range chain {
+	for i, l := range chain {
 		if len(chain)-i > lineage.MaxChain {
 			continue
 		}
-		value.Chain[i%lineage.MaxChain] = bpfExeId{Ino: id.Ino, Dev: id.Dev}
+		value.Chain[i%lineage.MaxChain] = bpfLink{
+			Exe:  bpfExeId{Ino: l.Exe.Ino, Dev: l.Exe.Dev},
+			Args: l.Args,
+		}
 	}
 	return value
 }

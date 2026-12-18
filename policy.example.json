@@ -1,4 +1,8 @@
 {
+  "args": {
+    "/usr/bin/go": 1,
+    "/usr/bin/git": 1
+  },
   "rules": [
     {
       "name": "ssh-keys",

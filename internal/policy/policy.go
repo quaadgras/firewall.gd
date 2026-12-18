@@ -21,7 +21,40 @@ const (
 
 // Policy is the whole policy file.
 type Policy struct {
-	Rules []Rule `json:"rules"`
+	// Args names the executables whose first arguments are part of what
+	// they are in a lineage, and how many of them: {"/usr/bin/go": 1} makes
+	// "go test" and "go mod" two different links. The arguments are the
+	// ones the program was started with, and have to end within the first
+	// 256 bytes of its command line.
+	Args  map[string]int `json:"args"`
+	Rules []Rule         `json:"rules"`
+}
+
+// Exe is one link of a lineage in the policy: an executable, and the
+// arguments it was started with if Policy.Args counts them. In the file it is
+// a path, or a list of a path and arguments.
+type Exe struct {
+	Path string
+	Args []string
+}
+
+func (e *Exe) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &e.Path); err == nil {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil || len(list) == 0 {
+		return fmt.Errorf("a link of a lineage is a path or a list of a path and arguments, not %s", data)
+	}
+	e.Path, e.Args = list[0], list[1:]
+	return nil
+}
+
+func (e Exe) MarshalJSON() ([]byte, error) {
+	if len(e.Args) == 0 {
+		return json.Marshal(e.Path)
+	}
+	return json.Marshal(append([]string{e.Path}, e.Args...))
 }
 
 // Rule guards some files against every lineage but the ones it allows.
@@ -34,10 +67,10 @@ type Rule struct {
 	// Guard is the kinds of access refused: "read", "write" or both.
 	// Writing covers creating, renaming and removing.
 	Guard []string `json:"guard"`
-	// Allow lists the lineages that may pass. A lineage is the path of
-	// every executable exec'd on the way from init to the process, in
-	// order, as the daemon reports it for an access it would refuse.
-	Allow [][]string `json:"allow"`
+	// Allow lists the lineages that may pass. A lineage is every
+	// executable exec'd on the way from init to the process, in order, as
+	// the daemon reports it for an access it would refuse.
+	Allow [][]Exe `json:"allow"`
 }
 
 // Load reads the policy file at path.
@@ -61,6 +94,14 @@ func Load(path string) (*Policy, error) {
 func (p *Policy) validate() error {
 	if len(p.Rules) == 0 {
 		return errors.New("no rules")
+	}
+	for exe, n := range p.Args {
+		if !filepath.IsAbs(exe) {
+			return fmt.Errorf("args: executable %q is not an absolute path", exe)
+		}
+		if n < 1 || n > lineage.MaxArgs {
+			return fmt.Errorf("args: %s counts %d arguments, it can count 1 to %d", exe, n, lineage.MaxArgs)
+		}
 	}
 	names := make(map[string]bool)
 	for i, r := range p.Rules {
@@ -90,8 +131,25 @@ func (p *Policy) validate() error {
 				return fmt.Errorf("rule %q allows a lineage of %d executables, the most is %d", r.Name, len(chain), lineage.MaxChain)
 			}
 			for _, exe := range chain {
-				if !filepath.IsAbs(exe) {
-					return fmt.Errorf("rule %q: executable %q is not an absolute path", r.Name, exe)
+				if !filepath.IsAbs(exe.Path) {
+					return fmt.Errorf("rule %q: executable %q is not an absolute path", r.Name, exe.Path)
+				}
+				n, counted := p.Args[exe.Path]
+				switch {
+				case len(exe.Args) > 0 && !counted:
+					return fmt.Errorf("rule %q: %s is given arguments, but args does not count any for it", r.Name, exe.Path)
+				case len(exe.Args) > n:
+					return fmt.Errorf("rule %q: %s is given %d arguments, and args counts %d", r.Name, exe.Path, len(exe.Args), n)
+				}
+				size := 0
+				for _, arg := range exe.Args {
+					if strings.ContainsRune(arg, 0) {
+						return fmt.Errorf("rule %q: an argument of %s has a zero byte", r.Name, exe.Path)
+					}
+					size += len(arg) + 1
+				}
+				if size >= lineage.ArgWindow {
+					return fmt.Errorf("rule %q: the arguments of %s are %d bytes, which is past what is read of a command line", r.Name, exe.Path, size)
 				}
 			}
 		}
@@ -133,24 +191,37 @@ type Allowed struct {
 type Compiled struct {
 	Protected map[lineage.ID]Target
 	Allowed   map[Allowed]struct{}
+	// Counted has the executables whose arguments are counted, and how many.
+	Counted map[lineage.ID]uint32
 	// Names has the path of every file the policy names.
 	Names map[lineage.ID]string
 	// Warnings say what in the policy does not hold on this system.
 	Warnings []string
 }
 
-// Compile resolves the policy's paths. seed is the daemon's secret for
-// lineage hashes. A path that cannot be resolved is left out with a warning:
+// Compile resolves the policy's paths. seed and argsKey are the daemon's
+// secrets for hashes of lineages and of arguments. A path that cannot be resolved is left out with a warning:
 // a file that does not exist yet is not guarded, and a lineage with a missing
 // executable allows nothing.
-func (p *Policy) Compile(seed uint64) *Compiled {
+func (p *Policy) Compile(seed, argsKey uint64) *Compiled {
 	c := &Compiled{
 		Protected: make(map[lineage.ID]Target),
 		Allowed:   make(map[Allowed]struct{}),
+		Counted:   make(map[lineage.ID]uint32),
 		Names:     make(map[lineage.ID]string),
 	}
 	warn := func(format string, args ...any) {
 		c.Warnings = append(c.Warnings, fmt.Sprintf(format, args...))
+	}
+	for exe, n := range p.Args {
+		id, err := lineage.Stat(exe)
+		if err != nil {
+			warn("args: %v: its arguments are not counted until it exists", err)
+			continue
+		}
+		// Two names for one file: the kernel side can count only one way.
+		c.Counted[id] = max(c.Counted[id], uint32(n))
+		c.Names[id] = exe
 	}
 	untrusted := make(map[string]bool)
 	for i, r := range p.Rules {
@@ -170,23 +241,30 @@ func (p *Policy) Compile(seed uint64) *Compiled {
 		}
 	chains:
 		for _, chain := range r.Allow {
-			ids := make([]lineage.ID, len(chain))
+			links := make([]lineage.Link, len(chain))
 			for j, exe := range chain {
-				id, err := lineage.Stat(exe)
+				id, err := lineage.Stat(exe.Path)
 				if err != nil {
-					warn("rule %q: %v: the lineage ending in %s allows nothing", r.Name, err, chain[len(chain)-1])
+					warn("rule %q: %v: the lineage ending in %s allows nothing", r.Name, err, chain[len(chain)-1].Path)
 					continue chains
 				}
-				ids[j] = id
-				c.Names[id] = exe
-				if !untrusted[exe] {
-					if err := lineage.Untrusted(exe); err != nil {
-						untrusted[exe] = true
-						warn("rule %q trusts %s, which a user other than root can change: %v", r.Name, exe, err)
+				links[j].Exe = id
+				if _, counted := c.Counted[id]; counted {
+					links[j].Args = lineage.HashArgs(argsKey, exe.Args, false)
+				} else if len(exe.Args) > 0 {
+					// validate saw args count it, and since then it is gone.
+					warn("rule %q: the arguments of %s are not counted: the lineage allows nothing", r.Name, exe.Path)
+					continue chains
+				}
+				c.Names[id] = exe.Path
+				if !untrusted[exe.Path] {
+					if err := lineage.Untrusted(exe.Path); err != nil {
+						untrusted[exe.Path] = true
+						warn("rule %q trusts %s, which a user other than root can change: %v", r.Name, exe.Path, err)
 					}
 				}
 			}
-			c.Allowed[Allowed{Rule: uint32(i), Hash: lineage.Fold(seed, ids)}] = struct{}{}
+			c.Allowed[Allowed{Rule: uint32(i), Hash: lineage.Fold(seed, links)}] = struct{}{}
 		}
 	}
 	return c

@@ -36,27 +36,102 @@ func Stat(path string) (ID, error) {
 	}, nil
 }
 
-// Mix adds id to the hash h of a lineage. It must match mix in
+// Link is one exec in a lineage: the executable, and a hash of its first
+// arguments (from HashArgs) if the policy counts them for that executable, or
+// else zero.
+type Link struct {
+	Exe  ID
+	Args uint64
+}
+
+// Mix adds a link to the hash h of a lineage. It must match mix in
 // bpf/firewall.bpf.c.
-func Mix(h uint64, id ID) uint64 {
-	h ^= id.Ino
+func Mix(h uint64, l Link) uint64 {
+	h ^= l.Exe.Ino
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
-	h ^= uint64(id.Dev)
+	h ^= uint64(l.Exe.Dev)
 	h *= 0xc4ceb9fe1a85ec53
 	h ^= h >> 33
+	if l.Args != 0 {
+		h ^= l.Args
+		h *= 0x9e3779b97f4a7c15
+		h ^= h >> 33
+	}
 	return h
 }
 
-// Fold returns the hash of a whole chain, oldest executable first. seed is
-// the daemon's secret for this boot: without it a process cannot work out
-// which files would give it the hash of a lineage that is allowed.
-func Fold(seed uint64, chain []ID) uint64 {
+// Fold returns the hash of a whole chain, oldest link first. seed is the
+// daemon's secret for this boot: without it a process cannot work out which
+// files would give it the hash of a lineage that is allowed.
+func Fold(seed uint64, chain []Link) uint64 {
 	h := seed
-	for _, id := range chain {
-		h = Mix(h, id)
+	for _, l := range chain {
+		h = Mix(h, l)
 	}
 	return h
+}
+
+// ArgWindow is how many bytes of a command line the kernel side looks at.
+// Arguments that the policy counts have to end within it.
+const ArgWindow = 256
+
+// MaxArgs is the most arguments the policy can count for an executable.
+const MaxArgs = 8
+
+const (
+	argsPrime = 0x100000001b3
+	argsEnd   = 0x100
+	argsCut   = 0x1ff
+)
+
+// HashArgs returns the hash of the counted arguments of a command, which do
+// not include argv[0]. cut says that not all of them could be read, which
+// gives one hash whatever was read, that no arguments have. key is the daemon's secret. The hash
+// is never zero, and must match hash_args in bpf/firewall.bpf.c.
+func HashArgs(key uint64, args []string, cut bool) uint64 {
+	a := key
+	for _, arg := range args {
+		for i := 0; i < len(arg); i++ {
+			a = (a ^ uint64(arg[i])) * argsPrime
+		}
+		a = (a ^ argsEnd) * argsPrime
+	}
+	if cut {
+		a = (key ^ argsCut) * argsPrime
+	}
+	a ^= a >> 32
+	if a == 0 {
+		a = 1
+	}
+	return a
+}
+
+// CountedArgs returns the first n arguments after argv[0] of a command line,
+// as the kernel side reads them: window is the start of the command line, at
+// most ArgWindow bytes, with a zero byte after each argument, and total is
+// the length of all of it. cut reports that the n arguments did not end
+// within the window. HashArgs of the two results is what the kernel computed.
+func CountedArgs(window []byte, total, n int) (args []string, cut bool) {
+	if len(window) > ArgWindow {
+		window = window[:ArgWindow]
+	}
+	arg := 0
+	start := 0
+	for i, b := range window {
+		if arg > n {
+			break
+		}
+		if b != 0 {
+			continue
+		}
+		if arg > 0 {
+			args = append(args, string(window[start:i]))
+		}
+		arg++
+		start = i + 1
+	}
+	return args, arg <= n && total > len(window)
 }
 
 // Untrusted reports why the file at path could be changed by a user other

@@ -53,16 +53,22 @@ func LSMActive() (bool, error) {
 }
 
 type guard struct {
-	opts Options
-	log  *slog.Logger
-	seed uint64
+	opts    Options
+	log     *slog.Logger
+	seed    uint64 // secret for hashes of lineages
+	argsKey uint64 // secret for hashes of arguments
 
-	lineages, protected, allowed *ebpf.Map
+	lineages, protected, allowed, countedMap *ebpf.Map
+
+	// counted is the executables whose arguments are counted, as last
+	// given to the kernel.
+	counted map[lineage.ID]uint32
 
 	mu     sync.Mutex
 	names  map[lineage.ID]string // executables and guarded files
-	policy *policy.Policy        // as last loaded
-	warned map[string]bool       // policy warnings already logged
+	args   map[lineage.Link]argText
+	policy *policy.Policy  // as last loaded
+	warned map[string]bool // policy warnings already logged
 	recent map[reportKey]time.Time
 }
 
@@ -72,6 +78,7 @@ func Run(ctx context.Context, opts Options) error {
 		opts:   opts,
 		log:    opts.Log,
 		names:  make(map[lineage.ID]string),
+		args:   make(map[lineage.Link]argText),
 		warned: make(map[string]bool),
 		recent: make(map[reportKey]time.Time),
 	}
@@ -89,11 +96,12 @@ func Run(ctx context.Context, opts Options) error {
 		return errors.New(`cannot enforce: the kernel was not booted with "bpf" in its lsm= list (see /sys/kernel/security/lsm)`)
 	}
 
-	var seed [8]byte
-	if _, err := rand.Read(seed[:]); err != nil {
+	var secrets [16]byte
+	if _, err := rand.Read(secrets[:]); err != nil {
 		return err
 	}
-	g.seed = binary.NativeEndian.Uint64(seed[:])
+	g.seed = binary.NativeEndian.Uint64(secrets[:8])
+	g.argsKey = binary.NativeEndian.Uint64(secrets[8:])
 
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return fmt.Errorf("removing the locked memory limit: %w", err)
@@ -119,6 +127,9 @@ func Run(ctx context.Context, opts Options) error {
 	if err := spec.Variables["enforcing"].Set(enforcing); err != nil {
 		return err
 	}
+	if err := spec.Variables["args_key"].Set(g.argsKey); err != nil {
+		return err
+	}
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		var verr *ebpf.VerifierError
@@ -131,9 +142,14 @@ func Run(ctx context.Context, opts Options) error {
 	g.lineages = coll.Maps[bpfMapLineages]
 	g.protected = coll.Maps[bpfMapProtected]
 	g.allowed = coll.Maps[bpfMapAllowed]
+	g.countedMap = coll.Maps[bpfMapCounted]
 
 	// Lineages first: nothing is guarded until the tasks that are already
-	// running have one, and the guarded files are added last of all.
+	// running have one, and the guarded files are added last of all. The
+	// kernel has to know whose arguments count before it sees an exec.
+	if err := g.sync(false); err != nil {
+		return err
+	}
 	var links []link.Link
 	defer func() {
 		for _, l := range links {
@@ -165,7 +181,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("giving running tasks a lineage: %w", err)
 	}
-	if err := g.sync(); err != nil {
+	if err := g.sync(true); err != nil {
 		return err
 	}
 	mode := "reporting"
@@ -194,7 +210,7 @@ func Run(ctx context.Context, opts Options) error {
 			g.policy = pol
 			g.mu.Unlock()
 		}
-		if err := g.sync(); err != nil {
+		if err := g.sync(true); err != nil {
 			return err
 		}
 	}
@@ -208,12 +224,23 @@ func (g *guard) warn(msg string) {
 	}
 }
 
-// sync makes the kernel's maps hold what the policy resolves to now.
-func (g *guard) sync() error {
-	c := g.policy.Compile(g.seed)
+// sync makes the kernel's maps hold what the policy resolves to now. The
+// guarded files are left out unless guarding is set.
+func (g *guard) sync(guarding bool) error {
+	c := g.policy.Compile(g.seed, g.argsKey)
 	for _, w := range c.Warnings {
 		g.warn(w)
 	}
+	// A lineage has the arguments that were counted when each of its
+	// programs was started, so a change here is only for what starts next.
+	counted := make(map[bpfExeId]uint32, len(c.Counted))
+	for id, n := range c.Counted {
+		counted[bpfExeId{Ino: id.Ino, Dev: id.Dev}] = n
+	}
+	if err := syncMap(g.countedMap, counted, func(n uint32) uint32 { return n }); err != nil {
+		return fmt.Errorf("updating counted arguments: %w", err)
+	}
+	g.counted = c.Counted
 	g.mu.Lock()
 	for id, name := range c.Names {
 		g.names[id] = name
@@ -227,6 +254,9 @@ func (g *guard) sync() error {
 	}
 	if err := syncMap(g.allowed, allowed, func(struct{}) uint8 { return 1 }); err != nil {
 		return fmt.Errorf("updating allowed lineages: %w", err)
+	}
+	if !guarding {
+		return nil
 	}
 	protected := make(map[bpfExeId]bpfRule, len(c.Protected))
 	for id, t := range c.Protected {
