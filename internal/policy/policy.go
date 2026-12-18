@@ -34,7 +34,98 @@ type Policy struct {
 	// login on the console. Everything run from one is trusted with all
 	// that is guarded.
 	Exempt [][]Exe `json:"exempt"`
-	Rules  []Rule  `json:"rules"`
+	// Reset lists executables that begin a lineage of their own when they
+	// are started with the environment that Environment describes, so that
+	// rules can be written from them on, whatever started them: a terminal
+	// is a terminal however it was opened. Without an Environment there
+	// are no resets.
+	Reset []Exe `json:"reset"`
+	// Environment says what the environment of a reset point has to be.
+	Environment *Environment `json:"environment"`
+	Rules       []Rule       `json:"rules"`
+	// Desktop keeps what a compositor gives only to some of its clients,
+	// such as typing as a keyboard and seeing the screen, from programs
+	// that are not of the desktop.
+	Desktop *Desktop `json:"desktop"`
+}
+
+// SandboxSuffix is what the path of a compositor's socket is followed by in
+// the path of the socket for its sandboxed clients.
+const SandboxSuffix = ".sandbox"
+
+// MaxSocketPath is the longest path that a socket can have, and
+// MaxSocketPatterns how many patterns of them a policy can have.
+const (
+	MaxSocketPath     = 107
+	MaxSocketPatterns = 8
+)
+
+// MatchSocket reports whether a path is one that pattern names: "*" in the
+// pattern is any run of characters but "/", and every other character is
+// itself. It must match glob_step in bpf/firewall.bpf.c, which is what
+// decides.
+func MatchSocket(pattern, path string) bool {
+	p, t, starP, starT, star := 0, 0, 0, 0, false
+	for {
+		var pc byte
+		if p < len(pattern) {
+			pc = pattern[p]
+		}
+		if t == len(path) {
+			if pc == '*' {
+				p++
+				continue
+			}
+			return pc == 0
+		}
+		switch {
+		case pc == '*':
+			star, starP, starT = true, p, t
+			p++
+		case pc == path[t]:
+			p++
+			t++
+		case star && path[starT] != '/':
+			starT++
+			t, p = starT, starP+1
+		default:
+			return false
+		}
+	}
+}
+
+// Desktop names the sockets of the compositor, and who may connect to them.
+// Anything else that connects to one is connected to the socket of the same
+// path with SandboxSuffix after it. "firewall sandbox" makes that socket, and
+// has the compositor treat what connects there as it does a program in a
+// sandbox: it gets a window and no more. The compositor needs no change.
+type Desktop struct {
+	// Sockets are the paths where compositors listen, as patterns in
+	// which "*" is any part of a name: "/run/user/*/wayland-*".
+	Sockets []string `json:"sockets"`
+	// Allow lists the lineages that connect to the compositor itself:
+	// the programs that make up the desktop, such as its panel.
+	Allow [][]Exe `json:"allow"`
+}
+
+// Environment describes the environment that a reset point has to be started
+// with, by pointing at a process that has it.
+type Environment struct {
+	// Of is the lineage of that process: one that is started early in the
+	// session and by nothing but the system, such as the desktop's panel.
+	// Its environment is read as it is started.
+	Of []Exe `json:"of"`
+	// Except names the variables that the environment of a reset point may
+	// have, lack, or have another value for. Whoever starts the reset point
+	// chooses them, so they have to be ones that it does nothing with.
+	Except []string `json:"except"`
+	// Descriptors is "any" if a reset point may be started with files
+	// open past the first three, which are its input and output. It may
+	// not otherwise: what starts it could hand it a file that way. A
+	// program only uses such a file if it is told of it, which the
+	// environment is how, so "any" is for a desktop that leaves files
+	// open in what it starts.
+	Descriptors string `json:"descriptors"`
 }
 
 // Exe is one link of a lineage in the policy: an executable, and the
@@ -115,6 +206,27 @@ func (p *Policy) validate() error {
 			return fmt.Errorf("exempt: %w", err)
 		}
 	}
+	if len(p.Reset) > 0 && p.Environment == nil {
+		return errors.New("reset: there is no environment to say what a reset point is started with")
+	}
+	for _, exe := range p.Reset {
+		if err := p.validateChain([]Exe{exe}); err != nil {
+			return fmt.Errorf("reset: %w", err)
+		}
+	}
+	if env := p.Environment; env != nil {
+		if err := p.validateChain(env.Of); err != nil {
+			return fmt.Errorf("environment: of: %w", err)
+		}
+		if env.Descriptors != "" && env.Descriptors != "any" {
+			return fmt.Errorf("environment: descriptors is %q, and can only be \"any\"", env.Descriptors)
+		}
+		for _, name := range env.Except {
+			if name == "" || strings.ContainsAny(name, "=\x00") {
+				return fmt.Errorf("environment: except: %q is not the name of a variable", name)
+			}
+		}
+	}
 	names := make(map[string]bool)
 	for i, r := range p.Rules {
 		if r.Name == "" {
@@ -138,6 +250,27 @@ func (p *Policy) validate() error {
 		for _, chain := range r.Allow {
 			if err := p.validateChain(chain); err != nil {
 				return fmt.Errorf("rule %q: %w", r.Name, err)
+			}
+		}
+	}
+	if d := p.Desktop; d != nil {
+		if len(d.Sockets) == 0 {
+			return errors.New("desktop: no sockets")
+		}
+		if len(d.Sockets) > MaxSocketPatterns {
+			return fmt.Errorf("desktop: more than %d sockets", MaxSocketPatterns)
+		}
+		for _, pattern := range d.Sockets {
+			if !filepath.IsAbs(pattern) {
+				return fmt.Errorf("desktop: socket %q is not an absolute path", pattern)
+			}
+			if len(pattern)+len(SandboxSuffix) > MaxSocketPath {
+				return fmt.Errorf("desktop: socket %q is too long a path", pattern)
+			}
+		}
+		for _, chain := range d.Allow {
+			if err := p.validateChain(chain); err != nil {
+				return fmt.Errorf("desktop: %w", err)
 			}
 		}
 	}
@@ -216,6 +349,22 @@ type Compiled struct {
 	Counted map[lineage.ID]uint32
 	// Exempt has the hashes of the lineages that no rule applies to.
 	Exempt map[uint64]struct{}
+	// DesktopSockets has the patterns of the paths of compositors'
+	// sockets.
+	DesktopSockets []string
+	// DesktopAllowed has the hashes of the lineages that connect to the
+	// compositor itself.
+	DesktopAllowed map[uint64]struct{}
+	// Resets has the reset points, as they are in a lineage.
+	Resets map[lineage.Link]struct{}
+	// Anchors has the hashes of the lineages of the processes whose
+	// environment a reset point has to be started with.
+	Anchors map[uint64]struct{}
+	// AnyDescriptors is whether a reset point may be started with
+	// descriptors open past the first three.
+	AnyDescriptors bool
+	// EnvExcept has the lineage.EnvName of the variables that may differ.
+	EnvExcept map[uint64]struct{}
 	// Names has the path of every file and executable the policy names.
 	Names map[lineage.ID]string
 	// Warnings say what in the policy does not hold on this system.
@@ -241,11 +390,15 @@ func FileIdentity(path string) (lineage.ID, error) {
 // guarded, and a lineage with a missing executable matches nothing.
 func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 	c := &Compiled{
-		Protected: make(map[lineage.ID]Target),
-		Allowed:   make(map[Allowed]struct{}),
-		Counted:   make(map[lineage.ID]uint32),
-		Exempt:    make(map[uint64]struct{}),
-		Names:     make(map[lineage.ID]string),
+		Protected:      make(map[lineage.ID]Target),
+		Allowed:        make(map[Allowed]struct{}),
+		Counted:        make(map[lineage.ID]uint32),
+		Exempt:         make(map[uint64]struct{}),
+		DesktopAllowed: make(map[uint64]struct{}),
+		Resets:         make(map[lineage.Link]struct{}),
+		Anchors:        make(map[uint64]struct{}),
+		EnvExcept:      make(map[uint64]struct{}),
+		Names:          make(map[lineage.ID]string),
 	}
 	warn := func(format string, args ...any) {
 		c.Warnings = append(c.Warnings, fmt.Sprintf(format, args...))
@@ -291,28 +444,53 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		c.Counted[id] = max(c.Counted[id], uint32(p.Args[exe]))
 	}
 
-	// hash returns the hash of a lineage of the policy. where says what the
-	// lineage is for, in warnings.
+	// link returns what one executable of the policy is in a lineage. where
+	// says what it is for, in warnings.
+	link := func(where string, exe Exe) (lineage.Link, error) {
+		id, err := identity(where, exe.Path)
+		if err != nil {
+			return lineage.Link{}, err
+		}
+		l := lineage.Link{Exe: id}
+		if _, counted := c.Counted[id]; counted {
+			l.Args = lineage.HashArgs(key, exe.Args, false)
+		} else if len(exe.Args) > 0 {
+			// validate saw args count it, and since then it is gone.
+			return lineage.Link{}, fmt.Errorf("the arguments of %s are not counted", exe.Path)
+		}
+		return l, nil
+	}
+	// hash returns the hash of a lineage of the policy.
 	hash := func(where string, chain []Exe) (uint64, bool) {
 		links := make([]lineage.Link, len(chain))
 		for j, exe := range chain {
-			id, err := identity(where, exe.Path)
+			l, err := link(where, exe)
 			if err != nil {
 				warn("%s: %v: the lineage ending in %s matches nothing", where, err, chain[len(chain)-1].Path)
 				return 0, false
 			}
-			links[j].Exe = id
-			if _, counted := c.Counted[id]; counted {
-				links[j].Args = lineage.HashArgs(key, exe.Args, false)
-			} else if len(exe.Args) > 0 {
-				// validate saw args count it, and since then it is gone.
-				warn("%s: the arguments of %s are not counted: the lineage matches nothing", where, exe.Path)
-				return 0, false
-			}
+			links[j] = l
 		}
 		return lineage.Fold(seed, links), true
 	}
 
+	if env := p.Environment; env != nil {
+		c.AnyDescriptors = env.Descriptors == "any"
+		if h, ok := hash("environment", env.Of); ok {
+			c.Anchors[h] = struct{}{}
+		}
+		for _, name := range env.Except {
+			c.EnvExcept[lineage.EnvName(key, name)] = struct{}{}
+		}
+		for _, exe := range p.Reset {
+			l, err := link("reset", exe)
+			if err != nil {
+				warn("reset: %v: it is not a reset point until it exists", err)
+				continue
+			}
+			c.Resets[l] = struct{}{}
+		}
+	}
 	for _, chain := range p.Exempt {
 		if h, ok := hash("exempt", chain); ok {
 			c.Exempt[h] = struct{}{}
@@ -337,6 +515,14 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		for _, chain := range r.Allow {
 			if h, ok := hash(where, chain); ok {
 				c.Allowed[Allowed{Rule: uint32(i), Hash: h}] = struct{}{}
+			}
+		}
+	}
+	if d := p.Desktop; d != nil {
+		c.DesktopSockets = d.Sockets
+		for _, chain := range d.Allow {
+			if h, ok := hash("desktop", chain); ok {
+				c.DesktopAllowed[h] = struct{}{}
 			}
 		}
 	}

@@ -36,6 +36,43 @@ type bpfAllowKey struct {
 	Pad  uint32
 }
 
+type bpfDebugEvent struct {
+	_      structs.HostLayout
+	Type   uint32
+	Op     uint32
+	Tracer uint32
+	Target uint32
+	Flags  uint32
+	Pad    uint32
+	Comm   [16]int8
+}
+
+type bpfEnvEvent struct {
+	_         structs.HostLayout
+	Type      uint32
+	Kind      uint32
+	Pid       uint32
+	Detail    uint32
+	Link      bpfLink
+	Hash      uint64
+	Reference uint64
+}
+
+type bpfEnvWork struct {
+	_      structs.HostLayout
+	W      bpfWindow
+	Start  uint64
+	Total  uint32
+	Len    uint32
+	H      uint64
+	Name   uint64
+	Named  uint32
+	Any    uint32
+	Sum    uint64
+	N      uint32
+	Failed uint32
+}
+
 type bpfExeId struct {
 	_   structs.HostLayout
 	Ino uint64
@@ -57,13 +94,31 @@ type bpfExecEvent struct {
 	Args        [256]int8
 }
 
+type bpfForeignEvent struct {
+	_    structs.HostLayout
+	Type uint32
+	Pid  uint32
+	File bpfExeId
+}
+
+type bpfGlobWork struct {
+	_       structs.HostLayout
+	Path    [128]int8
+	P       uint32
+	T       uint32
+	StarP   uint32
+	StarT   uint32
+	Star    uint32
+	Matched uint32
+}
+
 type bpfLineage struct {
 	_      structs.HostLayout
 	Hash   uint64
 	Depth  uint32
 	Seeded uint32
 	Exempt uint32
-	Pad    uint32
+	Reset  uint32
 	Chain  [32]bpfLink
 }
 
@@ -79,6 +134,11 @@ type bpfRule struct {
 	Mask uint32
 }
 
+type bpfSocketPath struct {
+	_    structs.HostLayout
+	Path [128]int8
+}
+
 type bpfWindow struct {
 	_     structs.HostLayout
 	Bytes [256]int8
@@ -88,30 +148,54 @@ type bpfWindow struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	bpfMapAllowed           = "allowed"
-	bpfMapCounted           = "counted"
-	bpfMapEvents            = "events"
-	bpfMapExempt            = "exempt"
-	bpfMapIdentities        = "identities"
-	bpfMapLineages          = "lineages"
-	bpfMapProtected         = "protected"
-	bpfMapScratch           = "scratch"
-	bpfMapSeen              = "seen"
-	bpfProgAuditFileOpen    = "audit_file_open"
-	bpfProgAuditInodeCreate = "audit_inode_create"
-	bpfProgAuditInodeRename = "audit_inode_rename"
-	bpfProgAuditInodeUnlink = "audit_inode_unlink"
-	bpfProgLsmFileOpen      = "lsm_file_open"
-	bpfProgLsmInodeCreate   = "lsm_inode_create"
-	bpfProgLsmInodeRename   = "lsm_inode_rename"
-	bpfProgLsmInodeUnlink   = "lsm_inode_unlink"
-	bpfProgOnExec           = "on_exec"
-	bpfProgOnFork           = "on_fork"
-	bpfVarArgsKey           = "args_key"
-	bpfVarEnforcing         = "enforcing"
-	bpfVarUnusedAccessEvent = "unused_access_event"
-	bpfVarUnusedAllowKey    = "unused_allow_key"
-	bpfVarUnusedExecEvent   = "unused_exec_event"
+	bpfMapAllowed                 = "allowed"
+	bpfMapAnchors                 = "anchors"
+	bpfMapCounted                 = "counted"
+	bpfMapDescriptors             = "descriptors"
+	bpfMapDesktopAllowed          = "desktop_allowed"
+	bpfMapDesktopPatterns         = "desktop_patterns"
+	bpfMapEnvExcept               = "env_except"
+	bpfMapEnvWorks                = "env_works"
+	bpfMapEvents                  = "events"
+	bpfMapExempt                  = "exempt"
+	bpfMapForeign                 = "foreign"
+	bpfMapGlobWorks               = "glob_works"
+	bpfMapIdentities              = "identities"
+	bpfMapLineages                = "lineages"
+	bpfMapProtected               = "protected"
+	bpfMapReference               = "reference"
+	bpfMapResets                  = "resets"
+	bpfMapScratch                 = "scratch"
+	bpfMapSeen                    = "seen"
+	bpfProgAuditFileOpen          = "audit_file_open"
+	bpfProgAuditInodeCreate       = "audit_inode_create"
+	bpfProgAuditInodeRename       = "audit_inode_rename"
+	bpfProgAuditInodeUnlink       = "audit_inode_unlink"
+	bpfProgAuditPtraceAccessCheck = "audit_ptrace_access_check"
+	bpfProgAuditPtraceTraceme     = "audit_ptrace_traceme"
+	bpfProgDesktopConnect         = "desktop_connect"
+	bpfProgLsmFileOpen            = "lsm_file_open"
+	bpfProgLsmInodeCreate         = "lsm_inode_create"
+	bpfProgLsmInodeRename         = "lsm_inode_rename"
+	bpfProgLsmInodeUnlink         = "lsm_inode_unlink"
+	bpfProgLsmPtraceAccessCheck   = "lsm_ptrace_access_check"
+	bpfProgLsmPtraceTraceme       = "lsm_ptrace_traceme"
+	bpfProgOnExec                 = "on_exec"
+	bpfProgOnExit                 = "on_exit"
+	bpfProgOnFork                 = "on_fork"
+	bpfProgOnMmap                 = "on_mmap"
+	bpfProgOnMprotect             = "on_mprotect"
+	bpfVarArgsKey                 = "args_key"
+	bpfVarEnforcing               = "enforcing"
+	bpfVarInitMntNs               = "init_mnt_ns"
+	bpfVarInitUserNs              = "init_user_ns"
+	bpfVarLineageSeed             = "lineage_seed"
+	bpfVarUnusedAccessEvent       = "unused_access_event"
+	bpfVarUnusedAllowKey          = "unused_allow_key"
+	bpfVarUnusedDebugEvent        = "unused_debug_event"
+	bpfVarUnusedEnvEvent          = "unused_env_event"
+	bpfVarUnusedExecEvent         = "unused_exec_event"
+	bpfVarUnusedForeignEvent      = "unused_foreign_event"
 )
 
 // loadBpf returns the embedded CollectionSpec for bpf.
@@ -156,42 +240,66 @@ type bpfSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfProgramSpecs struct {
-	AuditFileOpen    *ebpf.ProgramSpec `ebpf:"audit_file_open"`
-	AuditInodeCreate *ebpf.ProgramSpec `ebpf:"audit_inode_create"`
-	AuditInodeRename *ebpf.ProgramSpec `ebpf:"audit_inode_rename"`
-	AuditInodeUnlink *ebpf.ProgramSpec `ebpf:"audit_inode_unlink"`
-	LsmFileOpen      *ebpf.ProgramSpec `ebpf:"lsm_file_open"`
-	LsmInodeCreate   *ebpf.ProgramSpec `ebpf:"lsm_inode_create"`
-	LsmInodeRename   *ebpf.ProgramSpec `ebpf:"lsm_inode_rename"`
-	LsmInodeUnlink   *ebpf.ProgramSpec `ebpf:"lsm_inode_unlink"`
-	OnExec           *ebpf.ProgramSpec `ebpf:"on_exec"`
-	OnFork           *ebpf.ProgramSpec `ebpf:"on_fork"`
+	AuditFileOpen          *ebpf.ProgramSpec `ebpf:"audit_file_open"`
+	AuditInodeCreate       *ebpf.ProgramSpec `ebpf:"audit_inode_create"`
+	AuditInodeRename       *ebpf.ProgramSpec `ebpf:"audit_inode_rename"`
+	AuditInodeUnlink       *ebpf.ProgramSpec `ebpf:"audit_inode_unlink"`
+	AuditPtraceAccessCheck *ebpf.ProgramSpec `ebpf:"audit_ptrace_access_check"`
+	AuditPtraceTraceme     *ebpf.ProgramSpec `ebpf:"audit_ptrace_traceme"`
+	DesktopConnect         *ebpf.ProgramSpec `ebpf:"desktop_connect"`
+	LsmFileOpen            *ebpf.ProgramSpec `ebpf:"lsm_file_open"`
+	LsmInodeCreate         *ebpf.ProgramSpec `ebpf:"lsm_inode_create"`
+	LsmInodeRename         *ebpf.ProgramSpec `ebpf:"lsm_inode_rename"`
+	LsmInodeUnlink         *ebpf.ProgramSpec `ebpf:"lsm_inode_unlink"`
+	LsmPtraceAccessCheck   *ebpf.ProgramSpec `ebpf:"lsm_ptrace_access_check"`
+	LsmPtraceTraceme       *ebpf.ProgramSpec `ebpf:"lsm_ptrace_traceme"`
+	OnExec                 *ebpf.ProgramSpec `ebpf:"on_exec"`
+	OnExit                 *ebpf.ProgramSpec `ebpf:"on_exit"`
+	OnFork                 *ebpf.ProgramSpec `ebpf:"on_fork"`
+	OnMmap                 *ebpf.ProgramSpec `ebpf:"on_mmap"`
+	OnMprotect             *ebpf.ProgramSpec `ebpf:"on_mprotect"`
 }
 
 // bpfMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfMapSpecs struct {
-	Allowed    *ebpf.MapSpec `ebpf:"allowed"`
-	Counted    *ebpf.MapSpec `ebpf:"counted"`
-	Events     *ebpf.MapSpec `ebpf:"events"`
-	Exempt     *ebpf.MapSpec `ebpf:"exempt"`
-	Identities *ebpf.MapSpec `ebpf:"identities"`
-	Lineages   *ebpf.MapSpec `ebpf:"lineages"`
-	Protected  *ebpf.MapSpec `ebpf:"protected"`
-	Scratch    *ebpf.MapSpec `ebpf:"scratch"`
-	Seen       *ebpf.MapSpec `ebpf:"seen"`
+	Allowed         *ebpf.MapSpec `ebpf:"allowed"`
+	Anchors         *ebpf.MapSpec `ebpf:"anchors"`
+	Counted         *ebpf.MapSpec `ebpf:"counted"`
+	Descriptors     *ebpf.MapSpec `ebpf:"descriptors"`
+	DesktopAllowed  *ebpf.MapSpec `ebpf:"desktop_allowed"`
+	DesktopPatterns *ebpf.MapSpec `ebpf:"desktop_patterns"`
+	EnvExcept       *ebpf.MapSpec `ebpf:"env_except"`
+	EnvWorks        *ebpf.MapSpec `ebpf:"env_works"`
+	Events          *ebpf.MapSpec `ebpf:"events"`
+	Exempt          *ebpf.MapSpec `ebpf:"exempt"`
+	Foreign         *ebpf.MapSpec `ebpf:"foreign"`
+	GlobWorks       *ebpf.MapSpec `ebpf:"glob_works"`
+	Identities      *ebpf.MapSpec `ebpf:"identities"`
+	Lineages        *ebpf.MapSpec `ebpf:"lineages"`
+	Protected       *ebpf.MapSpec `ebpf:"protected"`
+	Reference       *ebpf.MapSpec `ebpf:"reference"`
+	Resets          *ebpf.MapSpec `ebpf:"resets"`
+	Scratch         *ebpf.MapSpec `ebpf:"scratch"`
+	Seen            *ebpf.MapSpec `ebpf:"seen"`
 }
 
 // bpfVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfVariableSpecs struct {
-	ArgsKey           *ebpf.VariableSpec `ebpf:"args_key"`
-	Enforcing         *ebpf.VariableSpec `ebpf:"enforcing"`
-	UnusedAccessEvent *ebpf.VariableSpec `ebpf:"unused_access_event"`
-	UnusedAllowKey    *ebpf.VariableSpec `ebpf:"unused_allow_key"`
-	UnusedExecEvent   *ebpf.VariableSpec `ebpf:"unused_exec_event"`
+	ArgsKey            *ebpf.VariableSpec `ebpf:"args_key"`
+	Enforcing          *ebpf.VariableSpec `ebpf:"enforcing"`
+	InitMntNs          *ebpf.VariableSpec `ebpf:"init_mnt_ns"`
+	InitUserNs         *ebpf.VariableSpec `ebpf:"init_user_ns"`
+	LineageSeed        *ebpf.VariableSpec `ebpf:"lineage_seed"`
+	UnusedAccessEvent  *ebpf.VariableSpec `ebpf:"unused_access_event"`
+	UnusedAllowKey     *ebpf.VariableSpec `ebpf:"unused_allow_key"`
+	UnusedDebugEvent   *ebpf.VariableSpec `ebpf:"unused_debug_event"`
+	UnusedEnvEvent     *ebpf.VariableSpec `ebpf:"unused_env_event"`
+	UnusedExecEvent    *ebpf.VariableSpec `ebpf:"unused_exec_event"`
+	UnusedForeignEvent *ebpf.VariableSpec `ebpf:"unused_foreign_event"`
 }
 
 // bpfObjects contains all objects after they have been loaded into the kernel.
@@ -214,26 +322,46 @@ func (o *bpfObjects) Close() error {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfMaps struct {
-	Allowed    *ebpf.Map `ebpf:"allowed"`
-	Counted    *ebpf.Map `ebpf:"counted"`
-	Events     *ebpf.Map `ebpf:"events"`
-	Exempt     *ebpf.Map `ebpf:"exempt"`
-	Identities *ebpf.Map `ebpf:"identities"`
-	Lineages   *ebpf.Map `ebpf:"lineages"`
-	Protected  *ebpf.Map `ebpf:"protected"`
-	Scratch    *ebpf.Map `ebpf:"scratch"`
-	Seen       *ebpf.Map `ebpf:"seen"`
+	Allowed         *ebpf.Map `ebpf:"allowed"`
+	Anchors         *ebpf.Map `ebpf:"anchors"`
+	Counted         *ebpf.Map `ebpf:"counted"`
+	Descriptors     *ebpf.Map `ebpf:"descriptors"`
+	DesktopAllowed  *ebpf.Map `ebpf:"desktop_allowed"`
+	DesktopPatterns *ebpf.Map `ebpf:"desktop_patterns"`
+	EnvExcept       *ebpf.Map `ebpf:"env_except"`
+	EnvWorks        *ebpf.Map `ebpf:"env_works"`
+	Events          *ebpf.Map `ebpf:"events"`
+	Exempt          *ebpf.Map `ebpf:"exempt"`
+	Foreign         *ebpf.Map `ebpf:"foreign"`
+	GlobWorks       *ebpf.Map `ebpf:"glob_works"`
+	Identities      *ebpf.Map `ebpf:"identities"`
+	Lineages        *ebpf.Map `ebpf:"lineages"`
+	Protected       *ebpf.Map `ebpf:"protected"`
+	Reference       *ebpf.Map `ebpf:"reference"`
+	Resets          *ebpf.Map `ebpf:"resets"`
+	Scratch         *ebpf.Map `ebpf:"scratch"`
+	Seen            *ebpf.Map `ebpf:"seen"`
 }
 
 func (m *bpfMaps) Close() error {
 	return _BpfClose(
 		m.Allowed,
+		m.Anchors,
 		m.Counted,
+		m.Descriptors,
+		m.DesktopAllowed,
+		m.DesktopPatterns,
+		m.EnvExcept,
+		m.EnvWorks,
 		m.Events,
 		m.Exempt,
+		m.Foreign,
+		m.GlobWorks,
 		m.Identities,
 		m.Lineages,
 		m.Protected,
+		m.Reference,
+		m.Resets,
 		m.Scratch,
 		m.Seen,
 	)
@@ -243,27 +371,41 @@ func (m *bpfMaps) Close() error {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfVariables struct {
-	ArgsKey           *ebpf.Variable `ebpf:"args_key"`
-	Enforcing         *ebpf.Variable `ebpf:"enforcing"`
-	UnusedAccessEvent *ebpf.Variable `ebpf:"unused_access_event"`
-	UnusedAllowKey    *ebpf.Variable `ebpf:"unused_allow_key"`
-	UnusedExecEvent   *ebpf.Variable `ebpf:"unused_exec_event"`
+	ArgsKey            *ebpf.Variable `ebpf:"args_key"`
+	Enforcing          *ebpf.Variable `ebpf:"enforcing"`
+	InitMntNs          *ebpf.Variable `ebpf:"init_mnt_ns"`
+	InitUserNs         *ebpf.Variable `ebpf:"init_user_ns"`
+	LineageSeed        *ebpf.Variable `ebpf:"lineage_seed"`
+	UnusedAccessEvent  *ebpf.Variable `ebpf:"unused_access_event"`
+	UnusedAllowKey     *ebpf.Variable `ebpf:"unused_allow_key"`
+	UnusedDebugEvent   *ebpf.Variable `ebpf:"unused_debug_event"`
+	UnusedEnvEvent     *ebpf.Variable `ebpf:"unused_env_event"`
+	UnusedExecEvent    *ebpf.Variable `ebpf:"unused_exec_event"`
+	UnusedForeignEvent *ebpf.Variable `ebpf:"unused_foreign_event"`
 }
 
 // bpfPrograms contains all programs after they have been loaded into the kernel.
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfPrograms struct {
-	AuditFileOpen    *ebpf.Program `ebpf:"audit_file_open"`
-	AuditInodeCreate *ebpf.Program `ebpf:"audit_inode_create"`
-	AuditInodeRename *ebpf.Program `ebpf:"audit_inode_rename"`
-	AuditInodeUnlink *ebpf.Program `ebpf:"audit_inode_unlink"`
-	LsmFileOpen      *ebpf.Program `ebpf:"lsm_file_open"`
-	LsmInodeCreate   *ebpf.Program `ebpf:"lsm_inode_create"`
-	LsmInodeRename   *ebpf.Program `ebpf:"lsm_inode_rename"`
-	LsmInodeUnlink   *ebpf.Program `ebpf:"lsm_inode_unlink"`
-	OnExec           *ebpf.Program `ebpf:"on_exec"`
-	OnFork           *ebpf.Program `ebpf:"on_fork"`
+	AuditFileOpen          *ebpf.Program `ebpf:"audit_file_open"`
+	AuditInodeCreate       *ebpf.Program `ebpf:"audit_inode_create"`
+	AuditInodeRename       *ebpf.Program `ebpf:"audit_inode_rename"`
+	AuditInodeUnlink       *ebpf.Program `ebpf:"audit_inode_unlink"`
+	AuditPtraceAccessCheck *ebpf.Program `ebpf:"audit_ptrace_access_check"`
+	AuditPtraceTraceme     *ebpf.Program `ebpf:"audit_ptrace_traceme"`
+	DesktopConnect         *ebpf.Program `ebpf:"desktop_connect"`
+	LsmFileOpen            *ebpf.Program `ebpf:"lsm_file_open"`
+	LsmInodeCreate         *ebpf.Program `ebpf:"lsm_inode_create"`
+	LsmInodeRename         *ebpf.Program `ebpf:"lsm_inode_rename"`
+	LsmInodeUnlink         *ebpf.Program `ebpf:"lsm_inode_unlink"`
+	LsmPtraceAccessCheck   *ebpf.Program `ebpf:"lsm_ptrace_access_check"`
+	LsmPtraceTraceme       *ebpf.Program `ebpf:"lsm_ptrace_traceme"`
+	OnExec                 *ebpf.Program `ebpf:"on_exec"`
+	OnExit                 *ebpf.Program `ebpf:"on_exit"`
+	OnFork                 *ebpf.Program `ebpf:"on_fork"`
+	OnMmap                 *ebpf.Program `ebpf:"on_mmap"`
+	OnMprotect             *ebpf.Program `ebpf:"on_mprotect"`
 }
 
 func (p *bpfPrograms) Close() error {
@@ -272,12 +414,20 @@ func (p *bpfPrograms) Close() error {
 		p.AuditInodeCreate,
 		p.AuditInodeRename,
 		p.AuditInodeUnlink,
+		p.AuditPtraceAccessCheck,
+		p.AuditPtraceTraceme,
+		p.DesktopConnect,
 		p.LsmFileOpen,
 		p.LsmInodeCreate,
 		p.LsmInodeRename,
 		p.LsmInodeUnlink,
+		p.LsmPtraceAccessCheck,
+		p.LsmPtraceTraceme,
 		p.OnExec,
+		p.OnExit,
 		p.OnFork,
+		p.OnMmap,
+		p.OnMprotect,
 	)
 }
 

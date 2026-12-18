@@ -17,11 +17,19 @@ char LICENSE[] SEC("license") = "GPL";
 #define MAX_CHAIN 32 // executables kept per lineage (a power of two)
 #define MAX_WALK 12  // directory levels checked above an opened file
 #define ARG_WINDOW 256 // bytes of a command line that are looked at
+#define ENV_CHUNKS 128 // an environment is read in pieces of ARG_WINDOW bytes
+#define ENV_MAX (ENV_CHUNKS * ARG_WINDOW) // the largest that is read
 
 #define WANT_READ 1  // same bits as FMODE_READ
 #define WANT_WRITE 2 // same bits as FMODE_WRITE
 
 #define EPERM 1
+
+#define PROT_EXEC 4
+#define PTRACE_MODE_ATTACH 2
+#define AF_UNIX 1
+#define SUN_PATH 108 // the longest path of a socket
+#define FD_WORDS 64 // words of open descriptors that are looked at
 
 #define IDENTITY_DEV 0xffffffffU // no device has this number
 
@@ -70,10 +78,58 @@ struct linux_binprm {
 struct mm_struct {
 	unsigned long arg_start;
 	unsigned long arg_end;
+	unsigned long env_start;
+	unsigned long env_end;
+} CORE;
+
+struct ns_common {
+	unsigned int inum;
+} CORE;
+
+struct mnt_namespace {
+	struct ns_common ns;
+} CORE;
+
+struct user_namespace {
+	struct ns_common ns;
+} CORE;
+
+struct nsproxy {
+	struct mnt_namespace *mnt_ns;
+} CORE;
+
+struct cred {
+	struct user_namespace *user_ns;
+} CORE;
+
+struct fdtable {
+	unsigned int max_fds;
+	unsigned long *open_fds;
+} CORE;
+
+struct files_struct {
+	struct fdtable *fdt;
+} CORE;
+
+struct vm_area_struct {
+	struct file *vm_file;
+} CORE;
+
+struct sockaddr;
+
+struct bpf_sock_addr_kern {
+	struct sockaddr *uaddr;
 } CORE;
 
 struct task_struct {
 	struct mm_struct *mm;
+	int pid;
+	int tgid;
+	unsigned int ptrace;
+	unsigned in_execve : 1;
+	struct files_struct *files;
+	struct nsproxy *nsproxy;
+	const struct cred *cred;
 } CORE;
 
 // exe_id names a file by filesystem and inode. dev is the kernel's encoding
@@ -102,7 +158,7 @@ struct lineage {
 	__u32 depth; // links in the lineage, may exceed MAX_CHAIN
 	__u32 seeded; // how many of them the daemon read from /proc, not observed
 	__u32 exempt; // no rule applies: it descends from an exempt lineage
-	__u32 pad;
+	__u32 reset;  // it begins at a reset point, not at init
 	struct link chain[MAX_CHAIN]; // the last MAX_CHAIN, as a ring
 };
 
@@ -120,6 +176,56 @@ struct allow_key {
 enum event_type {
 	EVENT_EXEC = 1,
 	EVENT_ACCESS = 2,
+	EVENT_ENV = 3,
+	EVENT_FOREIGN = 4,
+	EVENT_DEBUG = 5,
+};
+
+enum env_kind {
+	ENV_REFERENCE = 1, // this environment is now the reference
+	ENV_RESET = 2,     // a reset point was started with the reference environment
+	ENV_NONE = 3,      // a reset point was started before there was a reference
+	ENV_DIFFERS = 4,   // a reset point was started with another environment
+	ENV_TRACED = 5,    // a reset point was started with a debugger attached
+	ENV_NAMESPACE = 6, // a reset point was started in namespaces that are not the system's
+	ENV_DESCRIPTORS = 7, // a reset point was started with a descriptor open past the first three
+};
+
+// env_event reports what became of the environment of a reset point, or of
+// the process that the reference environment is taken from.
+struct env_event {
+	__u32 type;
+	__u32 kind;
+	__u32 pid;
+	__u32 detail; // of ENV_DESCRIPTORS: the first descriptor that it has
+	struct link link;
+	__u64 hash;      // of the environment, zero if it could not be read
+	__u64 reference; // what it was compared to
+};
+
+// foreign_event reports that a process that runs an executable of root's has
+// mapped a file that is not root's as code.
+struct foreign_event {
+	__u32 type;
+	__u32 pid;
+	struct exe_id file;
+};
+
+enum debug_op {
+	DEBUG_ATTACH = 1,  // to attach as a debugger, or to read or write memory
+	DEBUG_TRACEME = 2, // to ask the parent to be the debugger
+};
+
+// debug_event reports that a process tried to become the debugger of one
+// that it may not.
+struct debug_event {
+	__u32 type;
+	__u32 op;
+	__u32 tracer;
+	__u32 target;
+	__u32 flags; // ACCESS_DENIED
+	__u32 pad;
+	char comm[16]; // of the tracer
 };
 
 enum access_op {
@@ -127,7 +233,10 @@ enum access_op {
 	OP_UNLINK = 2,
 	OP_RENAME = 3,
 	OP_CREATE = 4,
+	OP_CONNECT = 5,
 };
+
+#define RULE_DESKTOP 0xffffffffU // not a rule of the policy: the desktop's sockets
 
 enum access_flag {
 	ACCESS_UNTRACKED = 1, // the task has no lineage
@@ -170,12 +279,25 @@ struct access_event {
 const struct exec_event *unused_exec_event __attribute__((unused));
 const struct access_event *unused_access_event __attribute__((unused));
 const struct allow_key *unused_allow_key __attribute__((unused));
+const struct env_event *unused_env_event __attribute__((unused));
+const struct foreign_event *unused_foreign_event __attribute__((unused));
+const struct debug_event *unused_debug_event __attribute__((unused));
 
 // Set by the daemon before loading: refuse what the policy does not allow.
 volatile const __u8 enforcing;
 
-// Set by the daemon before loading: its secret for hashes of arguments.
+// Set by the daemon before loading: its secret for hashes of arguments and of
+// environments.
 volatile const __u64 args_key;
+
+// Set by the daemon before loading: its secret for hashes of lineages, which
+// is what the hash of a lineage starts from.
+volatile const __u64 lineage_seed;
+
+// Set by the daemon before loading: the system's own mount and user
+// namespaces, which are the daemon's.
+volatile const __u32 init_mnt_ns;
+volatile const __u32 init_user_ns;
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -216,6 +338,109 @@ struct {
 	__type(key, struct exe_id);
 	__type(value, __u64);
 } identities SEC(".maps");
+
+// The sockets of the desktop: patterns of the paths where its compositors
+// listen, in which "*" is any part of a name. A process that connects to one
+// is connected to the socket of that path with ".sandbox" after it, unless
+// its lineage is in desktop_allowed. The compositor has been told that what
+// connects there is in a sandbox, and gives it a window and no more: it does
+// not let it see the screen, type as a keyboard or draw over other windows.
+//
+// The paths are matched here, as a connection is made, so that a compositor
+// that has just started is covered from its first client on.
+#define PATH_BUF 128 // a power of two that holds SUN_PATH
+#define PATTERNS 8
+
+struct socket_path {
+	char path[PATH_BUF];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, PATTERNS);
+	__type(key, __u32);
+	__type(value, struct socket_path);
+} desktop_patterns SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, __u8);
+} desktop_allowed SEC(".maps");
+
+// glob_work is what a path is matched with. It is kept with the task for the
+// reasons that env_work is.
+struct glob_work {
+	char path[PATH_BUF];
+	__u32 p, t;           // where the match is, in the pattern and the path
+	__u32 star_p, star_t; // where it goes back to: the last "*", and what it stood for
+	__u32 star;           // there was a "*"
+	__u32 matched;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct glob_work);
+} glob_works SEC(".maps");
+
+// Foreign code: for a process, the first file that is not root's that it
+// mapped as code while it ran an executable of root's. From then on the
+// process is not the program that its lineage says, so the file is a link of
+// its lineage, and of those of the processes it starts. It is kept by process
+// and not in the lineage, which every thread has its own copy of.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, __u32);
+	__type(value, struct link);
+} foreign SEC(".maps");
+
+// Hashes of the lineages of the processes whose environment is the reference:
+// what the environment of a reset point has to be.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u64);
+	__type(value, __u8);
+} anchors SEC(".maps");
+
+// The hash of the reference environment, once there is one.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} reference SEC(".maps");
+
+// What the policy says of reset points, at key 0: if not zero, one may be
+// started with descriptors open past the first three.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} descriptors SEC(".maps");
+
+// Reset points: started with the reference environment, one of these begins
+// a lineage of its own, whatever started it.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct link);
+	__type(value, __u8);
+} resets SEC(".maps");
+
+// Hashes of the names of the variables that an environment may have, lack or
+// have another value for, and still be the reference environment.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u64);
+	__type(value, __u8);
+} env_except SEC(".maps");
 
 // Executables whose first arguments are part of their link, and how many.
 // The key is an identity.
@@ -336,6 +561,281 @@ static __always_inline __u64 hash_args(const struct window *w, __u32 len, __u32 
 	return a ? a : 1;
 }
 
+#define ENV_FINAL 0xd6e8feb86659fd93ULL
+
+static __always_inline __u64 env_final(__u64 x)
+{
+	x ^= x >> 32;
+	x *= ENV_FINAL;
+	x ^= x >> 32;
+	return x;
+}
+
+// env_work is what hash_env works with. It is kept with the task and not on
+// the stack: there the verifier follows every value that a hash can take, and
+// does not finish. Nor is it kept per CPU, where another process that starts
+// on the same CPU could swap a piece of its environment for one of this.
+struct env_work {
+	struct window w;
+	__u64 start;  // where the environment is, in the process
+	__u32 total;  // its length
+	__u32 len;    // bytes of it in w
+	__u64 h;      // hash of the variable that the next byte is in
+	__u64 name;   // hash of its name, once the name has ended
+	__u32 named;  // the name has ended
+	__u32 any;    // the variable has a byte
+	__u64 sum;    // of the hashes of the variables
+	__u32 n;      // variables in sum
+	__u32 failed; // a piece could not be read
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct env_work);
+} env_works SEC(".maps");
+
+struct env_state {
+	struct env_work *s;
+};
+
+static long env_byte(__u64 i, void *data)
+{
+	struct env_work *st = ((struct env_state *)data)->s;
+	__u64 name;
+	__u8 b;
+
+	if (i >= st->len)
+		return 1;
+	b = st->w.bytes[i & (ARG_WINDOW - 1)];
+	if (b) {
+		if (b == '=' && !st->named) {
+			st->named = 1;
+			st->name = st->h;
+		}
+		st->h = (st->h ^ b) * ARGS_PRIME;
+		st->any = 1;
+		return 0;
+	}
+	if (st->any) {
+		name = env_final(st->named ? st->name : st->h);
+		if (!bpf_map_lookup_elem(&env_except, &name)) {
+			// A sum, of odd numbers: a variable that is there twice
+			// does not cancel itself out, as it would in an xor.
+			st->sum += env_final(st->h) | 1;
+			st->n++;
+		}
+	}
+	st->h = args_key;
+	st->named = 0;
+	st->any = 0;
+	return 0;
+}
+
+static long env_chunk(__u64 i, void *data)
+{
+	struct env_work *st = ((struct env_state *)data)->s;
+	__u32 off = i * ARG_WINDOW, len;
+
+	if (off >= st->total)
+		return 1;
+	len = st->total - off;
+	if (len > ARG_WINDOW)
+		len = ARG_WINDOW;
+	if (bpf_probe_read_user(st->w.bytes, len, (void *)(st->start + off))) {
+		st->failed = 1;
+		return 1;
+	}
+	st->len = len;
+	bpf_loop(ARG_WINDOW, env_byte, data, 0);
+	return 0;
+}
+
+// hash_env returns a hash of the environment that task was started with: of
+// its variables whatever their order, but for those that the policy excepts.
+// It is zero if the environment is too long or cannot be read, and that is
+// the hash of no environment. It must match lineage.HashEnv in the daemon.
+static __always_inline __u64 hash_env(struct task_struct *task)
+{
+	struct mm_struct *mm = task->mm;
+	struct env_state st = {};
+	struct env_work *s;
+	__u64 total, e = 0;
+
+	if (!mm)
+		return 0;
+	s = bpf_task_storage_get(&env_works, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!s)
+		return 0;
+	total = mm->env_end - mm->env_start;
+	if (total <= ENV_MAX) {
+		s->start = mm->env_start;
+		s->total = total;
+		s->len = 0;
+		s->h = args_key;
+		s->name = 0;
+		s->named = 0;
+		s->any = 0;
+		s->sum = 0;
+		s->n = 0;
+		s->failed = 0;
+		st.s = s;
+		bpf_loop(ENV_CHUNKS, env_chunk, &st, 0);
+		if (!s->failed) {
+			e = env_final(s->sum + (__u64)s->n * 0x9e3779b97f4a7c15ULL);
+			if (!e)
+				e = 1;
+		}
+	}
+	bpf_task_storage_delete(&env_works, task);
+	return e;
+}
+
+static __always_inline void report_env(__u32 kind, const struct link *link, __u64 hash, __u64 ref, __u32 detail)
+{
+	struct env_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (!e)
+		return;
+	e->type = EVENT_ENV;
+	e->kind = kind;
+	e->pid = bpf_get_current_pid_tgid() >> 32;
+	e->detail = detail;
+	e->link = *link;
+	e->hash = hash;
+	e->reference = ref;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void append(struct lineage *l, const struct link *link)
+{
+	l->chain[l->depth & (MAX_CHAIN - 1)] = *link;
+	l->depth++;
+	l->hash = mix(l->hash, link);
+}
+
+// in_execve reports whether task is in the middle of an exec. The field is a
+// bit, and where it is depends on the kernel.
+static __always_inline bool in_execve(struct task_struct *task)
+{
+	unsigned long long v = 0;
+
+	bpf_probe_read_kernel(&v, __builtin_preserve_field_info(task->in_execve, 1),
+			      (void *)task + __builtin_preserve_field_info(task->in_execve, 0));
+	v <<= __builtin_preserve_field_info(task->in_execve, 4);
+	v >>= __builtin_preserve_field_info(task->in_execve, 5);
+	return v;
+}
+
+// mapped is called when the current process maps file as code. A program of
+// root's that maps a file that is not root's is no longer that program: a
+// library that was put in its way, or a program that the loader was asked to
+// run. The mappings of an exec itself are of the next program, which gets its
+// own link.
+static __always_inline void mapped(struct file *file)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct foreign_event *e;
+	struct link link = {};
+	struct inode *inode;
+	struct lineage *l;
+	__u32 tgid;
+
+	if (!file)
+		return;
+	inode = file->f_inode;
+	if (!inode || inode->i_uid.val == 0 || !ident(inode, &link.exe))
+		return;
+	if (in_execve(task))
+		return;
+	l = bpf_task_storage_get(&lineages, task, 0, 0);
+	if (!l || !l->depth || l->chain[(l->depth - 1) & (MAX_CHAIN - 1)].exe.dev != IDENTITY_DEV)
+		return;
+	tgid = task->tgid;
+	if (bpf_map_update_elem(&foreign, &tgid, &link, BPF_NOEXIST))
+		return;
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e)
+		return;
+	e->type = EVENT_FOREIGN;
+	e->pid = tgid;
+	e->file = link.exe;
+	bpf_ringbuf_submit(e, 0);
+}
+
+struct fd_state {
+	__u64 open_fds; // where the kernel keeps the open descriptors, a bit each
+	__u32 max;      // how many there can be
+	int fd;         // the one found
+};
+
+// fd_word is the body of the loop in first_descriptor: called through
+// bpf_loop, it is verified once and not for every word.
+static long fd_word(__u64 i, void *data)
+{
+	struct fd_state *st = data;
+	__u64 w = 0;
+
+	if (i * 64 >= st->max)
+		return 1;
+	if (bpf_probe_read_kernel(&w, sizeof(w), (void *)(st->open_fds + i * 8))) {
+		st->fd = i * 64;
+		return 1;
+	}
+	if (i == 0)
+		w &= ~7ULL;
+	if (!w)
+		return 0;
+	// The lowest bit that is set: the bits below it, counted.
+	w = (w & -w) - 1;
+	w = w - ((w >> 1) & 0x5555555555555555ULL);
+	w = (w & 0x3333333333333333ULL) + ((w >> 2) & 0x3333333333333333ULL);
+	w = (w + (w >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+	st->fd = i * 64 + ((w * 0x0101010101010101ULL) >> 56);
+	return 1;
+}
+
+// first_descriptor returns the lowest descriptor past the first three that
+// task has open, or a negative number if it has none. A table too large to
+// look through counts as having one.
+static __always_inline int first_descriptor(struct task_struct *task)
+{
+	struct files_struct *files = task->files;
+	struct fd_state st = { .fd = -1 };
+	struct fdtable *fdt;
+
+	if (!files)
+		return -1;
+	fdt = files->fdt;
+	if (!fdt)
+		return FD_WORDS * 64;
+	st.max = fdt->max_fds;
+	if (st.max > FD_WORDS * 64)
+		return FD_WORDS * 64;
+	st.open_fds = (__u64)fdt->open_fds;
+	bpf_loop(FD_WORDS, fd_word, &st, 0);
+	return st.fd;
+}
+
+// in_system_namespaces reports whether task sees the files that the system
+// does: it is in the mount and user namespaces of the daemon.
+static __always_inline bool in_system_namespaces(struct task_struct *task)
+{
+	struct nsproxy *nsproxy = task->nsproxy;
+	const struct cred *cred = task->cred;
+	struct mnt_namespace *mnt;
+	struct user_namespace *user;
+
+	if (!nsproxy || !cred || !init_mnt_ns || !init_user_ns)
+		return false;
+	mnt = nsproxy->mnt_ns;
+	user = cred->user_ns;
+	if (!mnt || !user)
+		return false;
+	return mnt->ns.inum == init_mnt_ns && user->ns.inum == init_user_ns;
+}
+
 SEC("tp_btf/task_newtask")
 int BPF_PROG(on_fork, struct task_struct *child, __u64 clone_flags)
 {
@@ -348,6 +848,31 @@ int BPF_PROG(on_fork, struct task_struct *child, __u64 clone_flags)
 	if (!to)
 		return 0;
 	__builtin_memcpy(to, from, sizeof(*to));
+	if (child->pid == child->tgid) {
+		// A process, with a copy of the memory of the one that starts
+		// it, and so of what that one mapped.
+		struct task_struct *parent = bpf_get_current_task_btf();
+		__u32 tgid = child->tgid, ptgid = parent->tgid;
+		struct link *f;
+
+		bpf_map_delete_elem(&foreign, &tgid);
+		f = bpf_map_lookup_elem(&foreign, &ptgid);
+		if (f) {
+			struct link link = *f;
+
+			append(to, &link);
+		}
+	}
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(on_exit, struct task_struct *task)
+{
+	__u32 tgid = task->tgid;
+
+	if (task->pid == task->tgid)
+		bpf_map_delete_elem(&foreign, &tgid);
 	return 0;
 }
 
@@ -408,12 +933,72 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 
 	l = bpf_task_storage_get(&lineages, task, 0, 0);
 	if (l) {
-		l->chain[l->depth & (MAX_CHAIN - 1)] = link;
-		l->depth++;
-		l->hash = mix(l->hash, &link);
+		__u32 tgid = task->tgid, why = 0, detail = 0;
+		struct link *foreign_link;
+		bool fresh = false;
+
+		// What the last program mapped is of the history of this one.
+		foreign_link = bpf_map_lookup_elem(&foreign, &tgid);
+		if (foreign_link) {
+			struct link was = *foreign_link;
+
+			append(l, &was);
+			bpf_map_delete_elem(&foreign, &tgid);
+		}
+
+		// A reset point that is started with the reference environment
+		// is what it would be started by anything, so what started it is
+		// forgotten: its lineage begins with itself.
+		if (bpf_map_lookup_elem(&resets, &link)) {
+			__u64 env = hash_env(task);
+			__u64 *ref = bpf_map_lookup_elem(&reference, &zero);
+			__u64 want = ref ? *ref : 0;
+
+			__u32 *any;
+			int fd;
+
+			// What started it has no other way into it either: it is
+			// not its debugger, it did not choose the files that it
+			// sees, and it left it nothing open but the first three.
+			if (!want)
+				why = ENV_NONE;
+			else if (!env || env != want)
+				why = ENV_DIFFERS;
+			else if (task->ptrace)
+				why = ENV_TRACED;
+			else if (!in_system_namespaces(task))
+				why = ENV_NAMESPACE;
+			else if ((fd = first_descriptor(task)) >= 0 &&
+				 !((any = bpf_map_lookup_elem(&descriptors, &zero)) && *any)) {
+				why = ENV_DESCRIPTORS;
+				detail = fd;
+			} else
+				why = ENV_RESET;
+			fresh = why == ENV_RESET;
+			report_env(why, &link, env, want, detail);
+		}
+		if (fresh) {
+			l->chain[0] = link;
+			l->depth = 1;
+			l->hash = mix(lineage_seed, &link);
+			l->seeded = 0;
+			l->exempt = 0;
+			l->reset = 1;
+		} else {
+			append(l, &link);
+		}
 		// Once exempt, so is everything that is started from here.
 		if (bpf_map_lookup_elem(&exempt, &l->hash))
 			l->exempt = 1;
+		// The environment of this process is the reference from now on.
+		if (bpf_map_lookup_elem(&anchors, &l->hash)) {
+			__u64 env = hash_env(task);
+
+			if (env) {
+				bpf_map_update_elem(&reference, &zero, &env, BPF_ANY);
+				report_env(ENV_REFERENCE, &link, env, env, 0);
+			}
+		}
 	}
 
 	if (bpf_map_update_elem(&seen, &link, &one, BPF_NOEXIST))
@@ -449,10 +1034,11 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	struct access_event *e;
 	struct allow_key key;
 	struct rule *r = 0;
+	struct link *f = 0;
 	struct lineage *l;
 	struct exe_id id;
 	__u64 pid_tgid;
-	__u32 rule;
+	__u32 rule, tgid;
 	int i;
 
 	if (!d || !want)
@@ -478,7 +1064,9 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	if (l) {
 		if (l->exempt)
 			return false;
-		key.hash = l->hash;
+		tgid = bpf_get_current_pid_tgid() >> 32;
+		f = bpf_map_lookup_elem(&foreign, &tgid);
+		key.hash = f ? mix(l->hash, f) : l->hash;
 		key.rule = rule;
 		key.pad = 0;
 		if (bpf_map_lookup_elem(&allowed, &key))
@@ -504,6 +1092,11 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	bpf_probe_read_kernel_str(e->name, sizeof(e->name), first->d_name.name);
 	if (l) {
 		__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
+		if (f) {
+			struct link link = *f;
+
+			append(&e->lineage, &link);
+		}
 	} else {
 		__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
 		e->flags |= ACCESS_UNTRACKED;
@@ -614,4 +1207,278 @@ int BPF_PROG(audit_inode_create, struct inode *dir, struct dentry *dentry)
 {
 	check(dentry, WANT_WRITE, OP_CREATE);
 	return 0;
+}
+
+// Code that a program maps. These only take note, so one set serves whether
+// or not the kernel calls BPF security modules.
+
+SEC("fentry/security_mmap_file")
+int BPF_PROG(on_mmap, struct file *file, unsigned long prot)
+{
+	if (prot & PROT_EXEC)
+		mapped(file);
+	return 0;
+}
+
+SEC("fentry/security_file_mprotect")
+int BPF_PROG(on_mprotect, struct vm_area_struct *vma, unsigned long reqprot, unsigned long prot)
+{
+	if (prot & PROT_EXEC)
+		mapped(vma->vm_file);
+	return 0;
+}
+
+// debug reports whether tracer must be refused as the debugger of target,
+// which is also what it takes to read and write its memory and to take its
+// open files. A process that began at a reset point, or that is exempt, is
+// trusted for what it is and not for what started it, so nothing may reach
+// into it but what it descends from: a debugger that was started from the
+// same lineage, as one is from a shell.
+static __always_inline bool debug(struct task_struct *tracer, struct task_struct *target, __u32 op)
+{
+	struct lineage *t, *by;
+	struct debug_event *e;
+	__u32 i, n;
+
+	if (!tracer || !target || tracer->tgid == target->tgid)
+		return false;
+	t = bpf_task_storage_get(&lineages, target, 0, 0);
+	if (!t || !(t->reset || t->exempt))
+		return false;
+	by = bpf_task_storage_get(&lineages, tracer, 0, 0);
+	if (by) {
+		if (by->exempt)
+			return false;
+		n = by->depth;
+		if (by->reset == t->reset && n <= t->depth && t->depth <= MAX_CHAIN) {
+			for (i = 0; i < MAX_CHAIN; i++) {
+				if (i >= n)
+					return false;
+				if (by->chain[i].exe.ino != t->chain[i].exe.ino ||
+				    by->chain[i].exe.dev != t->chain[i].exe.dev ||
+				    by->chain[i].args != t->chain[i].args)
+					break;
+			}
+			if (n == MAX_CHAIN && i == MAX_CHAIN)
+				return false;
+		}
+	}
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e)
+		return enforcing;
+	e->type = EVENT_DEBUG;
+	e->op = op;
+	e->tracer = tracer->tgid;
+	e->target = target->tgid;
+	e->flags = enforcing ? ACCESS_DENIED : 0;
+	e->pad = 0;
+	bpf_get_current_comm(e->comm, sizeof(e->comm));
+	bpf_ringbuf_submit(e, 0);
+	return enforcing;
+}
+
+SEC("lsm/ptrace_access_check")
+int BPF_PROG(lsm_ptrace_access_check, struct task_struct *child, unsigned int mode)
+{
+	if (!(mode & PTRACE_MODE_ATTACH))
+		return 0;
+	return debug(bpf_get_current_task_btf(), child, DEBUG_ATTACH) ? -EPERM : 0;
+}
+
+SEC("fentry/security_ptrace_access_check")
+int BPF_PROG(audit_ptrace_access_check, struct task_struct *child, unsigned int mode)
+{
+	if (mode & PTRACE_MODE_ATTACH)
+		debug(bpf_get_current_task_btf(), child, DEBUG_ATTACH);
+	return 0;
+}
+
+SEC("lsm/ptrace_traceme")
+int BPF_PROG(lsm_ptrace_traceme, struct task_struct *parent)
+{
+	return debug(parent, bpf_get_current_task_btf(), DEBUG_TRACEME) ? -EPERM : 0;
+}
+
+SEC("fentry/security_ptrace_traceme")
+int BPF_PROG(audit_ptrace_traceme, struct task_struct *parent)
+{
+	debug(parent, bpf_get_current_task_btf(), DEBUG_TRACEME);
+	return 0;
+}
+
+extern void *bpf_cast_to_kern_ctx(void *ctx) __ksym;
+extern int bpf_sock_addr_set_sun_path(struct bpf_sock_addr_kern *sa, const __u8 *sun_path, __u32 sun_path__sz) __ksym;
+
+struct glob_state {
+	struct glob_work *w;
+	const struct socket_path *pattern;
+};
+
+// glob_step is one step of matching a path with a pattern, in which "*" is
+// any run of characters but "/". It must match policy.MatchSocket in the
+// daemon.
+static long glob_step(__u64 i, void *data)
+{
+	struct glob_state *st = data;
+	struct glob_work *w = st->w;
+	char pc = st->pattern->path[w->p & (PATH_BUF - 1)];
+	char tc = w->path[w->t & (PATH_BUF - 1)];
+
+	if (!tc) {
+		// The path has ended: so has the pattern, but for "*".
+		if (pc == '*') {
+			w->p++;
+			return 0;
+		}
+		w->matched = !pc;
+		return 1;
+	}
+	if (pc == '*') {
+		w->star = 1;
+		w->star_p = w->p;
+		w->star_t = w->t;
+		w->p++;
+		return 0;
+	}
+	if (pc == tc) {
+		w->p++;
+		w->t++;
+		return 0;
+	}
+	// The last "*" stands for one character more, if it can.
+	if (w->star && w->path[w->star_t & (PATH_BUF - 1)] != '/') {
+		w->star_t++;
+		w->t = w->star_t;
+		w->p = w->star_p + 1;
+		return 0;
+	}
+	return 1;
+}
+
+static const char sandbox_suffix[8] = ".sandbox";
+
+// A connection to a socket of the desktop, by a process whose lineage the
+// policy does not allow there, is made to the socket for sandboxed clients.
+// This is how a compositor that knows nothing of lineages is made to treat a
+// program by its lineage.
+SEC("cgroup/connect_unix")
+int desktop_connect(struct bpf_sock_addr *ctx)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct bpf_sock_addr_kern *sa;
+	struct glob_state st = {};
+	struct access_event *e;
+	struct glob_work *w;
+	struct link *f = 0;
+	struct lineage *l;
+	__u64 pid_tgid, hash;
+	__u32 tgid, i, len;
+	int verdict = 1;
+	bool is = false;
+	long n;
+
+	if (ctx->user_family != AF_UNIX)
+		return 1;
+	// Nothing is of the desktop where the policy has no pattern.
+	i = 0;
+	st.pattern = bpf_map_lookup_elem(&desktop_patterns, &i);
+	if (!st.pattern || !st.pattern->path[0])
+		return 1;
+
+	l = bpf_task_storage_get(&lineages, task, 0, 0);
+	pid_tgid = bpf_get_current_pid_tgid();
+	if (l) {
+		if (l->exempt)
+			return 1;
+		tgid = pid_tgid >> 32;
+		f = bpf_map_lookup_elem(&foreign, &tgid);
+		hash = f ? mix(l->hash, f) : l->hash;
+		if (bpf_map_lookup_elem(&desktop_allowed, &hash))
+			return 1;
+	}
+
+	w = bpf_task_storage_get(&glob_works, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!w)
+		return 1;
+	sa = bpf_cast_to_kern_ctx(ctx);
+	__builtin_memset(w->path, 0, sizeof(w->path));
+	// After the two bytes of the family. A name that is not a path
+	// begins with a zero, and is read as the empty path.
+	n = bpf_probe_read_kernel_str(w->path, SUN_PATH, (void *)sa->uaddr + 2);
+	if (n <= 1)
+		goto out;
+	len = n - 1;
+	// The socket for sandboxed clients itself is where it is sent.
+	if (len >= sizeof(sandbox_suffix)) {
+		bool same = true;
+
+		for (i = 0; i < sizeof(sandbox_suffix); i++)
+			if (w->path[(len - sizeof(sandbox_suffix) + i) & (PATH_BUF - 1)] != sandbox_suffix[i])
+				same = false;
+		if (same)
+			goto out;
+	}
+	for (i = 0; i < PATTERNS; i++) {
+		__u32 k = i;
+
+		st.pattern = bpf_map_lookup_elem(&desktop_patterns, &k);
+		if (!st.pattern || !st.pattern->path[0])
+			break;
+		st.w = w;
+		w->p = 0;
+		w->t = 0;
+		w->star = 0;
+		w->star_p = 0;
+		w->star_t = 0;
+		w->matched = 0;
+		bpf_loop(PATH_BUF * PATH_BUF, glob_step, &st, 0);
+		if (w->matched) {
+			is = true;
+			break;
+		}
+	}
+	if (!is)
+		goto out;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (e) {
+		e->type = EVENT_ACCESS;
+		e->op = OP_CONNECT;
+		e->pid = pid_tgid >> 32;
+		e->tid = (__u32)pid_tgid;
+		e->uid = (__u32)bpf_get_current_uid_gid();
+		e->rule = RULE_DESKTOP;
+		e->want = 0;
+		e->flags = enforcing ? ACCESS_DENIED : 0;
+		__builtin_memset(&e->target, 0, sizeof(e->target));
+		bpf_get_current_comm(e->comm, sizeof(e->comm));
+		__builtin_memcpy(e->name, w->path, sizeof(e->name));
+		e->name[sizeof(e->name) - 1] = 0;
+		if (l) {
+			__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
+			if (f) {
+				struct link link = *f;
+
+				append(&e->lineage, &link);
+			}
+		} else {
+			__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
+			e->flags |= ACCESS_UNTRACKED;
+		}
+		bpf_ringbuf_submit(e, 0);
+	}
+	if (enforcing) {
+		// A path too long to add to cannot be connected to at all.
+		if (len + sizeof(sandbox_suffix) >= SUN_PATH) {
+			verdict = 0;
+			goto out;
+		}
+		for (i = 0; i < sizeof(sandbox_suffix); i++)
+			w->path[(len + i) & (PATH_BUF - 1)] = sandbox_suffix[i];
+		if (bpf_sock_addr_set_sun_path(sa, (const __u8 *)w->path, SUN_PATH))
+			verdict = 0;
+	}
+out:
+	bpf_task_storage_delete(&glob_works, task);
+	return verdict;
 }

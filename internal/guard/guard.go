@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
 	"strings"
@@ -60,6 +61,19 @@ type guard struct {
 	argsKey uint64 // secret for hashes of arguments
 
 	lineages, protected, allowed, countedMap, exemptMap, identityMap *ebpf.Map
+	anchorsMap, resetsMap, envExceptMap, referenceMap, foreignMap    *ebpf.Map
+	descriptorsMap                                                   *ebpf.Map
+
+	desktopPatternsMap, desktopAllowedMap *ebpf.Map
+
+	// anchors and envExcept are of the reference environment, as last
+	// given to the kernel.
+	anchors   map[uint64]struct{}
+	envExcept map[uint64]struct{}
+
+	// anchored is the processes found running with the lineage that the
+	// reference environment is taken from.
+	anchored []int
 
 	// counted is the executables whose arguments are counted, as last
 	// given to the kernel.
@@ -67,9 +81,11 @@ type guard struct {
 	// exempt is the hashes of exempt lineages, as last given to the kernel.
 	exempt map[uint64]struct{}
 
-	mu     sync.Mutex
-	names  map[lineage.ID]string // executables and guarded files
-	args   map[lineage.Link]argText
+	mu    sync.Mutex
+	names map[lineage.ID]string // executables and guarded files
+	args  map[lineage.Link]argText
+	// refEnv is the reference environment, to say how another differs.
+	refEnv map[string]string
 	policy *policy.Policy  // as last loaded
 	warned map[string]bool // policy warnings already logged
 	recent map[reportKey]time.Time
@@ -147,6 +163,20 @@ func Run(ctx context.Context, opts Options) error {
 	if err := spec.Variables["args_key"].Set(g.argsKey); err != nil {
 		return err
 	}
+	if err := spec.Variables["lineage_seed"].Set(g.seed); err != nil {
+		return err
+	}
+	// The namespaces of the daemon are taken to be the system's: a reset
+	// point has to be started in them.
+	for name, file := range map[string]string{"init_mnt_ns": "/proc/self/ns/mnt", "init_user_ns": "/proc/self/ns/user"} {
+		var st unix.Stat_t
+		if err := unix.Stat(file, &st); err != nil {
+			return fmt.Errorf("reading the namespaces of the daemon: %w", err)
+		}
+		if err := spec.Variables[name].Set(uint32(st.Ino)); err != nil {
+			return err
+		}
+	}
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		var verr *ebpf.VerifierError
@@ -162,6 +192,14 @@ func Run(ctx context.Context, opts Options) error {
 	g.countedMap = coll.Maps[bpfMapCounted]
 	g.exemptMap = coll.Maps[bpfMapExempt]
 	g.identityMap = coll.Maps[bpfMapIdentities]
+	g.anchorsMap = coll.Maps[bpfMapAnchors]
+	g.resetsMap = coll.Maps[bpfMapResets]
+	g.envExceptMap = coll.Maps[bpfMapEnvExcept]
+	g.referenceMap = coll.Maps[bpfMapReference]
+	g.foreignMap = coll.Maps[bpfMapForeign]
+	g.descriptorsMap = coll.Maps[bpfMapDescriptors]
+	g.desktopPatternsMap = coll.Maps[bpfMapDesktopPatterns]
+	g.desktopAllowedMap = coll.Maps[bpfMapDesktopAllowed]
 
 	// Lineages first: nothing is guarded until the tasks that are already
 	// running have one, and the guarded files are added last of all. The
@@ -178,7 +216,9 @@ func Run(ctx context.Context, opts Options) error {
 	for name, prog := range coll.Programs {
 		var l link.Link
 		var err error
-		if strings.HasPrefix(name, "lsm_") {
+		if name == bpfProgDesktopConnect {
+			l, err = attachDesktop(prog)
+		} else if strings.HasPrefix(name, "lsm_") {
 			l, err = link.AttachLSM(link.LSMOptions{Program: prog})
 		} else {
 			l, err = link.AttachTracing(link.TracingOptions{Program: prog})
@@ -288,6 +328,47 @@ func (g *guard) sync(guarding bool) error {
 		return fmt.Errorf("updating exempt lineages: %w", err)
 	}
 	g.exempt = c.Exempt
+
+	// Reset points, and what their environment has to be.
+	one := func(struct{}) uint8 { return 1 }
+	if err := syncMap(g.envExceptMap, c.EnvExcept, one); err != nil {
+		return fmt.Errorf("updating the reference environment: %w", err)
+	}
+	if err := syncMap(g.anchorsMap, c.Anchors, one); err != nil {
+		return fmt.Errorf("updating the reference environment: %w", err)
+	}
+	resets := make(map[bpfLink]struct{}, len(c.Resets))
+	for l := range c.Resets {
+		resets[bpfLink{Exe: bpfExeId{Ino: l.Exe.Ino, Dev: l.Exe.Dev}, Args: l.Args}] = struct{}{}
+	}
+	if err := g.syncDesktop(c.DesktopSockets, c.DesktopAllowed); err != nil {
+		return fmt.Errorf("updating the sockets of the desktop: %w", err)
+	}
+	var zero, any uint32
+	if c.AnyDescriptors {
+		any = 1
+	}
+	if err := g.descriptorsMap.Put(&zero, &any); err != nil {
+		return fmt.Errorf("updating reset points: %w", err)
+	}
+	if err := syncMap(g.resetsMap, resets, one); err != nil {
+		return fmt.Errorf("updating reset points: %w", err)
+	}
+	g.mu.Lock()
+	changed := g.envExcept != nil && !maps.Equal(g.envExcept, c.EnvExcept)
+	g.anchors, g.envExcept = c.Anchors, c.EnvExcept
+	g.mu.Unlock()
+	if changed {
+		// The reference is a hash without the excepted variables, so it
+		// is of another set of them now: it is taken again, from the
+		// process that it was taken from.
+		var zero uint32
+		var none uint64
+		if err := g.referenceMap.Put(&zero, &none); err != nil {
+			return fmt.Errorf("updating the reference environment: %w", err)
+		}
+		g.seedReference()
+	}
 	g.mu.Lock()
 	for id, name := range c.Names {
 		g.names[id] = name

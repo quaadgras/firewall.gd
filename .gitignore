@@ -1,2 +1,5 @@
 /firewall
 /policy.json
+/vm/
+*_test.go
+/.tests/

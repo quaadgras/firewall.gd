@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 
 	"github.com/cilium/ebpf"
@@ -27,6 +28,7 @@ const pidfdThread = unix.O_EXCL
 func (g *guard) seedTasks() (int, error) {
 	done := make(map[int]bool)
 	total := 0
+	defer g.seedReference()
 	// Tasks are started while /proc is read. One that is forked by a task
 	// that has its lineage inherits it, the others are found by another pass.
 	for pass := 0; pass < 4; pass++ {
@@ -124,6 +126,11 @@ func (g *guard) seedPass(done map[int]bool) (int, error) {
 			continue
 		}
 		chain := chainOf(pid, 0)
+		if _, ok := g.anchors[lineage.Fold(g.seed, chain)]; ok {
+			g.mu.Lock()
+			g.anchored = append(g.anchored, pid)
+			g.mu.Unlock()
+		}
 		tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
 		if err != nil {
 			continue
@@ -183,6 +190,42 @@ func (g *guard) seedTask(pid, tid int, chain []lineage.Link) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// seedReference takes the reference environment from a process that was
+// running before the daemon and has the lineage that the policy names, if the
+// kernel side has not seen one start since. It is read from /proc, where the
+// process shows its environment as it is now and not as it was started with.
+func (g *guard) seedReference() {
+	var zero uint32
+	var have uint64
+	if err := g.referenceMap.Lookup(&zero, &have); err != nil || have != 0 {
+		return
+	}
+	g.mu.Lock()
+	anchored := slices.Clone(g.anchored)
+	g.mu.Unlock()
+	// The last that was started first: it is the one the kernel side took.
+	slices.Reverse(anchored)
+	for _, pid := range anchored {
+		env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+		if err != nil {
+			continue
+		}
+		hash := lineage.HashEnv(g.argsKey, env, g.envExcept)
+		if hash == 0 {
+			continue
+		}
+		if err := g.referenceMap.Put(&zero, &hash); err != nil {
+			g.log.Error("writing the reference environment", "err", err)
+			return
+		}
+		g.mu.Lock()
+		g.refEnv = parseEnv(env)
+		g.mu.Unlock()
+		g.log.Info("environment reference", "pid", pid, "variables", len(g.refEnv), "source", "/proc")
+		return
+	}
 }
 
 // lineageOf returns chain as the kernel side stores it.

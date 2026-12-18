@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,14 +19,33 @@ import (
 
 // These match the enums in bpf/firewall.bpf.c.
 const (
-	eventExec   = 1
-	eventAccess = 2
+	eventExec    = 1
+	eventAccess  = 2
+	eventEnv     = 3
+	eventForeign = 4
+	eventDebug   = 5
+
+	envTraced      = 5
+	envNamespace   = 6
+	envDescriptors = 7
+
+	debugAttach  = 1
+	debugTraceme = 2
+
+	envReference = 1
+	envReset     = 2
+	envNone      = 3
+	envDiffers   = 4
 
 	accessUntracked = 1
 	accessDenied    = 2
 )
 
-var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create"}
+var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect"}
+
+// ruleDesktop is the rule of a report that is not of a rule of the policy,
+// but of a connection to a socket of the desktop.
+const ruleDesktop = 0xffffffff
 
 // reportKey is what makes two reports the same, so that a program which
 // reads a guarded file in a loop is reported once in a while.
@@ -68,6 +89,21 @@ func (g *guard) read(reader *ringbuf.Reader) {
 			var e bpfAccessEvent
 			if binary.Read(bytes.NewReader(raw), binary.NativeEndian, &e) == nil {
 				g.onAccess(&e)
+			}
+		case eventEnv:
+			var e bpfEnvEvent
+			if binary.Read(bytes.NewReader(raw), binary.NativeEndian, &e) == nil {
+				g.onEnv(&e)
+			}
+		case eventForeign:
+			var e bpfForeignEvent
+			if binary.Read(bytes.NewReader(raw), binary.NativeEndian, &e) == nil {
+				g.onForeign(&e)
+			}
+		case eventDebug:
+			var e bpfDebugEvent
+			if binary.Read(bytes.NewReader(raw), binary.NativeEndian, &e) == nil {
+				g.onDebug(&e)
 			}
 		}
 	}
@@ -116,6 +152,39 @@ func (g *guard) onExec(e *bpfExecEvent) {
 }
 
 // onAccess reports an access that the policy does not allow.
+// render returns a lineage as the policy would allow it: each link a path,
+// or a list of a path and the arguments that are counted for it. g.mu is held.
+func (g *guard) render(l *bpfLineage) []any {
+	depth := int(l.Depth)
+	kept := min(depth, lineage.MaxChain)
+	// The lineage is reported as the policy would allow it: a path, or a
+	// list of a path and the arguments that are counted for it.
+	chain := make([]any, 0, kept)
+	for i := depth - kept; i < depth; i++ {
+		c := l.Chain[i%lineage.MaxChain]
+		link := lineage.Link{Exe: lineage.ID{Dev: c.Exe.Dev, Ino: c.Exe.Ino}, Args: c.Args}
+		path, ok := g.names[link.Exe]
+		if !ok {
+			path = "?" + link.Exe.String()
+		}
+		if link.Args == 0 {
+			chain = append(chain, path)
+			continue
+		}
+		with := []string{path}
+		if text, ok := g.args[link]; !ok {
+			with = append(with, "?")
+		} else {
+			with = append(with, text.args...)
+			if text.cut {
+				with = append(with, "…")
+			}
+		}
+		chain = append(chain, with)
+	}
+	return chain
+}
+
 func (g *guard) onAccess(e *bpfAccessEvent) {
 	target := lineage.ID{Dev: e.Target.Dev, Ino: e.Target.Ino}
 	name := cstring(e.Name[:])
@@ -136,35 +205,12 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 	if path, ok := g.names[target]; ok {
 		file = path
 	}
+	chain := g.render(&e.Lineage)
 	depth := int(e.Lineage.Depth)
-	kept := min(depth, lineage.MaxChain)
-	// The lineage is reported as the policy would allow it: a path, or a
-	// list of a path and the arguments that are counted for it.
-	chain := make([]any, 0, kept)
-	for i := depth - kept; i < depth; i++ {
-		l := e.Lineage.Chain[i%lineage.MaxChain]
-		link := lineage.Link{Exe: lineage.ID{Dev: l.Exe.Dev, Ino: l.Exe.Ino}, Args: l.Args}
-		path, ok := g.names[link.Exe]
-		if !ok {
-			path = "?" + link.Exe.String()
-		}
-		if link.Args == 0 {
-			chain = append(chain, path)
-			continue
-		}
-		with := []string{path}
-		if text, ok := g.args[link]; !ok {
-			with = append(with, "?")
-		} else {
-			with = append(with, text.args...)
-			if text.cut {
-				with = append(with, "…")
-			}
-		}
-		chain = append(chain, with)
-	}
 	rule := fmt.Sprint(e.Rule)
-	if int(e.Rule) < len(g.policy.Rules) {
+	if e.Rule == ruleDesktop {
+		rule = "desktop"
+	} else if int(e.Rule) < len(g.policy.Rules) {
 		rule = g.policy.Rules[e.Rule].Name
 	}
 	g.mu.Unlock()
@@ -173,6 +219,10 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 	verdict := "would refuse"
 	if e.Flags&accessDenied != 0 {
 		verdict = "refused"
+	}
+	if e.Rule == ruleDesktop {
+		// It is connected, to the socket for sandboxed clients.
+		verdict = strings.NewReplacer("would refuse", "would sandbox", "refused", "sandboxed").Replace(verdict)
 	}
 	attrs := []any{
 		"rule", rule,
@@ -194,6 +244,167 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 		attrs = append(attrs, "note", fmt.Sprintf("the first %d executables were running before the daemon and were read from /proc", e.Lineage.Seeded))
 	}
 	g.log.Warn(verdict, attrs...)
+}
+
+// mappedPath returns the path of the file id among those that the process
+// pid has mapped, or "" if it is not found there.
+func mappedPath(pid uint32, id lineage.ID) string {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(maps), "\n") {
+		// address perms offset dev inode path
+		f := strings.Fields(line)
+		if len(f) < 6 || !strings.HasPrefix(f[5], "/") {
+			continue
+		}
+		if ino, err := strconv.ParseUint(f[4], 10, 64); err != nil || ino != id.Ino {
+			continue
+		}
+		path := strings.Join(f[5:], " ")
+		if got, err := lineage.Stat(path); err == nil && got == id {
+			return path
+		}
+	}
+	return ""
+}
+
+// onForeign reports a program of root's that has mapped a file that is not
+// root's as code, and learns the name of the file for the lineages that it is
+// a link of from then on.
+func (g *guard) onForeign(e *bpfForeignEvent) {
+	id := lineage.ID{Dev: e.File.Dev, Ino: e.File.Ino}
+	exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", e.Pid))
+	// The kernel side reports the file as it is about to be mapped.
+	path := mappedPath(e.Pid, id)
+	for i := 0; path == "" && i < 5; i++ {
+		time.Sleep(10 * time.Millisecond)
+		path = mappedPath(e.Pid, id)
+	}
+	g.mu.Lock()
+	if path != "" {
+		g.names[id] = path
+	} else if known, ok := g.names[id]; ok {
+		path = known
+	} else {
+		path = "?" + id.String()
+	}
+	g.mu.Unlock()
+	g.log.Warn("foreign code", "pid", e.Pid, "exe", exe, "file", path)
+}
+
+// onDebug reports a process that tried to become the debugger of one that
+// it may not, or to read or write its memory.
+func (g *guard) onDebug(e *bpfDebugEvent) {
+	msg := "would refuse"
+	if e.Flags&accessDenied != 0 {
+		msg = "refused"
+	}
+	op := "attach"
+	if e.Op == debugTraceme {
+		op = "traceme"
+	}
+	exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", e.Tracer))
+	target, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", e.Target))
+	g.log.Warn(msg, "rule", "debugger", "op", op, "pid", e.Tracer, "comm", cstring(e.Comm[:]), "exe", exe, "target", e.Target, "file", target)
+}
+
+// parseEnv returns the variables of an environment as /proc shows it.
+func parseEnv(env []byte) map[string]string {
+	vars := make(map[string]string)
+	for _, v := range bytes.Split(env, []byte{0}) {
+		if len(v) == 0 {
+			continue
+		}
+		name, value, _ := bytes.Cut(v, []byte{'='})
+		vars[string(name)] = string(value)
+	}
+	return vars
+}
+
+// onEnv reports what became of a reset point, and keeps the reference
+// environment to say how another differs from it.
+func (g *guard) onEnv(e *bpfEnvEvent) {
+	// What the process shows of its environment now, which is what it was
+	// started with unless it has written over it since.
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", e.Pid))
+	g.mu.Lock()
+	except := g.envExcept
+	g.mu.Unlock()
+	same := err == nil && lineage.HashEnv(g.argsKey, env, except) == e.Hash
+
+	id := lineage.ID{Dev: e.Link.Exe.Dev, Ino: e.Link.Exe.Ino}
+	g.mu.Lock()
+	exe, ok := g.names[id]
+	if !ok {
+		exe = "?" + id.String()
+	}
+	ref := g.refEnv
+	if e.Kind == envReference && same {
+		g.refEnv = parseEnv(env)
+	}
+	if e.Kind == envReference {
+		g.anchored = append(g.anchored, int(e.Pid))
+	}
+	g.mu.Unlock()
+
+	switch e.Kind {
+	case envReference:
+		// verified: the daemon reads the same environment as the kernel did.
+		g.log.Info("environment reference", "pid", e.Pid, "exe", exe, "variables", len(parseEnv(env)), "source", "exec", "verified", same)
+	case envReset:
+		g.log.Info("reset", "pid", e.Pid, "exe", exe)
+	case envNone:
+		g.log.Warn("not reset: there is no reference environment yet", "pid", e.Pid, "exe", exe)
+	case envTraced:
+		g.log.Warn("not reset: it was started with a debugger attached", "pid", e.Pid, "exe", exe)
+	case envNamespace:
+		g.log.Warn("not reset: it was started in namespaces that are not the system's", "pid", e.Pid, "exe", exe)
+	case envDescriptors:
+		// What the descriptor is, if the process still has it.
+		open, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", e.Pid, e.Detail))
+		g.log.Warn("not reset: it was started with a descriptor open past the first three", "pid", e.Pid, "exe", exe, "descriptor", e.Detail, "open", open)
+	case envDiffers:
+		attrs := []any{"pid", e.Pid, "exe", exe}
+		switch {
+		case e.Hash == 0:
+			attrs = append(attrs, "note", "its environment is too long to read")
+		case !same || ref == nil:
+			attrs = append(attrs, "note", "how it differs could not be read")
+		default:
+			// Names only: values can be secrets.
+			var added, removed, changed []string
+			vars := parseEnv(env)
+			skip := func(name string) bool {
+				_, ok := except[lineage.EnvName(g.argsKey, name)]
+				return ok
+			}
+			for name, value := range vars {
+				if skip(name) {
+					continue
+				}
+				if old, ok := ref[name]; !ok {
+					added = append(added, name)
+				} else if old != value {
+					changed = append(changed, name)
+				}
+			}
+			for name := range ref {
+				if _, ok := vars[name]; !ok && !skip(name) {
+					removed = append(removed, name)
+				}
+			}
+			slices.Sort(added)
+			slices.Sort(removed)
+			slices.Sort(changed)
+			attrs = append(attrs, "added", added, "removed", removed, "changed", changed)
+			if len(added)+len(removed)+len(changed) == 0 {
+				attrs = append(attrs, "note", "it has a variable more than once")
+			}
+		}
+		g.log.Warn("not reset: the environment is not the reference", attrs...)
+	}
 }
 
 func cstring(b []int8) string {

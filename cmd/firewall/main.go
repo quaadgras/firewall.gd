@@ -15,6 +15,7 @@ import (
 	"firewall.gd/internal/doctor"
 	"firewall.gd/internal/guard"
 	"firewall.gd/internal/policy"
+	"firewall.gd/internal/sandbox"
 )
 
 const defaultPolicy = "/etc/firewall.gd/policy.json"
@@ -25,6 +26,8 @@ func usage() {
   run     guard the files in the policy (as root)
   check   read a policy and say what does not hold on this system
   doctor  look for ways around the guard on this system
+  sandbox make the socket that programs not of the desktop reach the
+          compositor by (in the desktop session, not as root)
 
 Run "firewall <command> -h" for a command's flags.
 `)
@@ -41,6 +44,8 @@ func main() {
 		err = run(os.Args[2:])
 	case "check":
 		err = check(os.Args[2:])
+	case "sandbox":
+		err = sandboxCmd(os.Args[2:])
 	case "doctor":
 		if doctor.Print(os.Stdout, doctor.Run()) == doctor.Fail {
 			os.Exit(1)
@@ -89,8 +94,26 @@ func check(args []string) error {
 	if len(c.Exempt) > 0 {
 		fmt.Printf("%d lineages are exempt from every rule\n", len(c.Exempt))
 	}
+	if len(c.Resets) > 0 {
+		fmt.Printf("%d executables are reset points\n", len(c.Resets))
+	}
 	if len(c.Counted) > 0 {
 		fmt.Printf("arguments are counted for %d executables\n", len(c.Counted))
 	}
 	return nil
+}
+
+func sandboxCmd(args []string) error {
+	fs := flag.NewFlagSet("sandbox", flag.ExitOnError)
+	display := fs.String("display", os.Getenv("WAYLAND_DISPLAY"), "the compositor, as WAYLAND_DISPLAY names it")
+	fs.Parse(args)
+	path, err := sandbox.Socket(*display)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return sandbox.Run(ctx, path, func(socket string) {
+		fmt.Println("sandboxed clients connect to", socket)
+	})
 }

@@ -148,6 +148,67 @@ func CountedArgs(window []byte, total, n int) (args []string, cut bool) {
 	return args, arg <= n && total > len(window)
 }
 
+// EnvMax is the longest environment that the kernel side reads. A longer one
+// has no hash.
+const EnvMax = 128 * ArgWindow
+
+func envFinal(x uint64) uint64 {
+	x ^= x >> 32
+	x *= 0xd6e8feb86659fd93
+	x ^= x >> 32
+	return x
+}
+
+// EnvName returns the hash of the name of an environment variable, by which
+// HashEnv is told the variables to leave out. key is the daemon's secret.
+func EnvName(key uint64, name string) uint64 {
+	h := key
+	for i := 0; i < len(name); i++ {
+		h = (h ^ uint64(name[i])) * argsPrime
+	}
+	return envFinal(h)
+}
+
+// HashEnv returns a hash of an environment as a process is started with it,
+// each variable followed by a zero byte: of its variables whatever their
+// order, but for those whose EnvName is in except. A variable that is there
+// twice is not the same as once. The hash is zero, which is that of no
+// environment, if this one is longer than EnvMax. It must match hash_env in
+// bpf/firewall.bpf.c.
+func HashEnv(key uint64, env []byte, except map[uint64]struct{}) uint64 {
+	if len(env) > EnvMax {
+		return 0
+	}
+	var sum uint64
+	var n uint64
+	h, name, named, any := key, uint64(0), false, false
+	for _, b := range env {
+		if b != 0 {
+			if b == '=' && !named {
+				named, name = true, h
+			}
+			h = (h ^ uint64(b)) * argsPrime
+			any = true
+			continue
+		}
+		if any {
+			if !named {
+				name = h
+			}
+			if _, skip := except[envFinal(name)]; !skip {
+				sum += envFinal(h) | 1
+				n++
+			}
+		}
+		h, named, any = key, false, false
+	}
+	e := envFinal(sum + n*0x9e3779b97f4a7c15)
+	if e == 0 {
+		e = 1
+	}
+	return e
+}
+
 // Untrusted reports why the file at path could be changed by a user other
 // than root, or nil if it cannot. A lineage is only as good as the files in
 // it: an executable that its user can rewrite keeps its inode, and so its
