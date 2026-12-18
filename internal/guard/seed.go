@@ -53,13 +53,13 @@ type procInfo struct {
 // them now, which it can have changed since it was started.
 func (g *guard) procLink(pid int) (lineage.Link, error) {
 	exe := fmt.Sprintf("/proc/%d/exe", pid)
-	id, err := lineage.Stat(exe)
+	id, err := g.identify(exe)
 	if err != nil {
 		return lineage.Link{}, err
 	}
 	link := lineage.Link{Exe: id}
 	var text *argText
-	if n, ok := g.counted[id]; ok {
+	if n, ok := g.counted[link.Exe]; ok {
 		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 		if err != nil {
 			return lineage.Link{}, err
@@ -70,9 +70,9 @@ func (g *guard) procLink(pid int) (lineage.Link, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, known := g.names[id]; !known {
+	if _, known := g.names[link.Exe]; !known {
 		if name, err := os.Readlink(exe); err == nil {
-			g.names[id] = name
+			g.names[link.Exe] = name
 		}
 	}
 	if text != nil {
@@ -192,7 +192,14 @@ func (g *guard) lineageOf(chain []lineage.Link) bpfLineage {
 		Depth:  uint32(len(chain)),
 		Seeded: uint32(len(chain)),
 	}
+	// What the kernel does at each exec: exempt from the first link at
+	// which the lineage is one that the policy exempts.
+	h := g.seed
 	for i, l := range chain {
+		h = lineage.Mix(h, l)
+		if _, ok := g.exempt[h]; ok {
+			value.Exempt = 1
+		}
 		if len(chain)-i > lineage.MaxChain {
 			continue
 		}

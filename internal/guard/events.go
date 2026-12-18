@@ -90,6 +90,7 @@ func (g *guard) onExec(e *bpfExecEvent) {
 		g.mu.Unlock()
 	}
 	given := cstring(e.Filename[:])
+	file := lineage.ID{Dev: e.File.Dev, Ino: e.File.Ino}
 	// The name as it was given to exec can be relative to a directory that
 	// is not known here, so a name is kept only if it leads to the file.
 	name := "?" + given
@@ -97,7 +98,7 @@ func (g *guard) onExec(e *bpfExecEvent) {
 		if !filepath.IsAbs(candidate) {
 			continue
 		}
-		if got, err := lineage.Stat(candidate); err != nil || got != id {
+		if got, err := lineage.Stat(candidate); err != nil || got != file {
 			continue
 		}
 		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {

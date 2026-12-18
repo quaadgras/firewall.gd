@@ -23,6 +23,8 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define EPERM 1
 
+#define IDENTITY_DEV 0xffffffffU // no device has this number
+
 // The few kernel fields that are read, relocated against the running kernel.
 #define CORE __attribute__((preserve_access_index))
 
@@ -30,9 +32,14 @@ struct super_block {
 	__u32 s_dev;
 } CORE;
 
+typedef struct {
+	__u32 val;
+} kuid_t;
+
 struct inode {
 	struct super_block *i_sb;
 	__u64 i_ino;
+	kuid_t i_uid;
 } CORE;
 
 struct qstr {
@@ -71,6 +78,12 @@ struct task_struct {
 
 // exe_id names a file by filesystem and inode. dev is the kernel's encoding
 // of the device number (major << 20 | minor).
+//
+// In a lineage it can also be an identity: dev is IDENTITY_DEV and ino is a
+// number made up for an executable that is root's, the first time it is run.
+// An identity is passed on to the file that replaces the executable, as an
+// update does, so the lineages it is in stay as they were. An executable that
+// is not root's is in a lineage as its file.
 struct exe_id {
 	__u64 ino;
 	__u32 dev;
@@ -88,6 +101,8 @@ struct lineage {
 	__u64 hash;  // of every link in the lineage, in order
 	__u32 depth; // links in the lineage, may exceed MAX_CHAIN
 	__u32 seeded; // how many of them the daemon read from /proc, not observed
+	__u32 exempt; // no rule applies: it descends from an exempt lineage
+	__u32 pad;
 	struct link chain[MAX_CHAIN]; // the last MAX_CHAIN, as a ring
 };
 
@@ -125,6 +140,7 @@ struct exec_event {
 	__u32 type;
 	__u32 pid;
 	struct link link;
+	struct exe_id file; // the file, where link has an identity
 	__u32 args_counted; // arguments the policy counts, or zero
 	__u32 args_len;     // bytes of args that were read
 	__u32 args_total;   // bytes in the whole command line
@@ -184,7 +200,25 @@ struct {
 	__type(value, __u8);
 } allowed SEC(".maps");
 
+// Hashes of the lineages that no rule applies to, nor to what they start.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u64);
+	__type(value, __u8);
+} exempt SEC(".maps");
+
+// The identity of each executable that is root's and has been run, or has
+// been asked about by the daemon.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct exe_id);
+	__type(value, __u64);
+} identities SEC(".maps");
+
 // Executables whose first arguments are part of their link, and how many.
+// The key is an identity.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
@@ -324,13 +358,31 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 	struct window *w = 0;
 	struct exec_event *e;
 	struct link link = {};
+	struct exe_id file;
 	struct lineage *l;
 	struct file *f;
 	__u8 one = 1;
+	__u64 *identity;
 
 	f = bprm->file;
-	if (!f || !ident(f->f_inode, &link.exe))
+	if (!f || !ident(f->f_inode, &file))
 		return 0;
+	link.exe = file;
+	if (f->f_inode->i_uid.val == 0) {
+		identity = bpf_map_lookup_elem(&identities, &file);
+		if (!identity) {
+			// Its first run. If another CPU is at the same point, one
+			// of the two numbers is kept and both use it.
+			__u64 fresh = ((__u64)bpf_get_prandom_u32() << 32) | bpf_get_prandom_u32();
+
+			bpf_map_update_elem(&identities, &file, &fresh, BPF_NOEXIST);
+			identity = bpf_map_lookup_elem(&identities, &file);
+		}
+		if (identity) {
+			link.exe.ino = *identity;
+			link.exe.dev = IDENTITY_DEV;
+		}
+	}
 
 	// The arguments are read here, as the kernel has just written them.
 	// Later they are the process's own memory, to change as it likes.
@@ -359,6 +411,9 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 		l->chain[l->depth & (MAX_CHAIN - 1)] = link;
 		l->depth++;
 		l->hash = mix(l->hash, &link);
+		// Once exempt, so is everything that is started from here.
+		if (bpf_map_lookup_elem(&exempt, &l->hash))
+			l->exempt = 1;
 	}
 
 	if (bpf_map_update_elem(&seen, &link, &one, BPF_NOEXIST))
@@ -371,6 +426,7 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 	e->type = EVENT_EXEC;
 	e->pid = bpf_get_current_pid_tgid() >> 32;
 	e->link = link;
+	e->file = file;
 	e->args_counted = n;
 	e->args_len = len;
 	e->args_total = total;
@@ -420,6 +476,8 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 
 	l = bpf_task_storage_get(&lineages, bpf_get_current_task_btf(), 0, 0);
 	if (l) {
+		if (l->exempt)
+			return false;
 		key.hash = l->hash;
 		key.rule = rule;
 		key.pad = 0;
@@ -452,6 +510,42 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	}
 	bpf_ringbuf_submit(e, 0);
 	return enforcing;
+}
+
+// handover is called when the file at from is about to be renamed onto the
+// file at onto, which is how a file is replaced by its update. What the
+// policy says of the old file is from then on said of the new one, with no
+// moment between: its identity as an executable, and its guard. The old
+// file's are taken away, as its inode can be given to another file once it is
+// gone.
+//
+// This trusts whoever may rename onto the file with what the file is trusted
+// with, which they could have written into it anyway. An identity is only
+// used for a file that is root's.
+static __always_inline void handover(struct dentry *from, struct dentry *onto)
+{
+	struct exe_id src, dst;
+	__u64 *identity;
+	struct rule *r;
+
+	if (!from || !onto)
+		return;
+	if (!ident(from->d_inode, &src) || !ident(onto->d_inode, &dst))
+		return;
+	identity = bpf_map_lookup_elem(&identities, &dst);
+	if (identity) {
+		__u64 v = *identity;
+
+		bpf_map_update_elem(&identities, &src, &v, BPF_ANY);
+		bpf_map_delete_elem(&identities, &dst);
+	}
+	r = bpf_map_lookup_elem(&protected, &dst);
+	if (r) {
+		struct rule v = *r;
+
+		bpf_map_update_elem(&protected, &src, &v, BPF_ANY);
+		bpf_map_delete_elem(&protected, &dst);
+	}
 }
 
 // Every hook exists twice. The lsm/ programs can refuse an access, and load
@@ -490,7 +584,13 @@ int BPF_PROG(lsm_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 {
 	if (check(old_dentry, WANT_WRITE, OP_RENAME))
 		return -EPERM;
-	return check(new_dentry, WANT_WRITE, OP_RENAME) ? -EPERM : 0;
+	if (check(new_dentry, WANT_WRITE, OP_RENAME))
+		return -EPERM;
+	// For an exchange of two files the kernel calls this twice, which
+	// leaves both without what was said of them until the daemon next
+	// reads the policy.
+	handover(old_dentry, new_dentry);
+	return 0;
 }
 
 SEC("fentry/security_inode_rename")
@@ -499,6 +599,7 @@ int BPF_PROG(audit_inode_rename, struct inode *old_dir, struct dentry *old_dentr
 {
 	check(old_dentry, WANT_WRITE, OP_RENAME);
 	check(new_dentry, WANT_WRITE, OP_RENAME);
+	handover(old_dentry, new_dentry);
 	return 0;
 }
 

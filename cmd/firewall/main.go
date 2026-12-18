@@ -81,11 +81,14 @@ func check(args []string) error {
 	if err != nil {
 		return err
 	}
-	c := p.Compile(0, 0)
+	c := p.Compile(0, 0, policy.FileIdentity)
 	for _, w := range c.Warnings {
 		fmt.Println("warning:", w)
 	}
 	fmt.Printf("%d rules guard %d files and directories, and allow %d lineages\n", len(p.Rules), len(c.Protected), len(c.Allowed))
+	if len(c.Exempt) > 0 {
+		fmt.Printf("%d lineages are exempt from every rule\n", len(c.Exempt))
+	}
 	if len(c.Counted) > 0 {
 		fmt.Printf("arguments are counted for %d executables\n", len(c.Counted))
 	}

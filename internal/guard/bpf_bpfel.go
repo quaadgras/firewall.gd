@@ -48,6 +48,7 @@ type bpfExecEvent struct {
 	Type        uint32
 	Pid         uint32
 	Link        bpfLink
+	File        bpfExeId
 	ArgsCounted uint32
 	ArgsLen     uint32
 	ArgsTotal   uint32
@@ -61,6 +62,8 @@ type bpfLineage struct {
 	Hash   uint64
 	Depth  uint32
 	Seeded uint32
+	Exempt uint32
+	Pad    uint32
 	Chain  [32]bpfLink
 }
 
@@ -88,6 +91,8 @@ const (
 	bpfMapAllowed           = "allowed"
 	bpfMapCounted           = "counted"
 	bpfMapEvents            = "events"
+	bpfMapExempt            = "exempt"
+	bpfMapIdentities        = "identities"
 	bpfMapLineages          = "lineages"
 	bpfMapProtected         = "protected"
 	bpfMapScratch           = "scratch"
@@ -167,13 +172,15 @@ type bpfProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfMapSpecs struct {
-	Allowed   *ebpf.MapSpec `ebpf:"allowed"`
-	Counted   *ebpf.MapSpec `ebpf:"counted"`
-	Events    *ebpf.MapSpec `ebpf:"events"`
-	Lineages  *ebpf.MapSpec `ebpf:"lineages"`
-	Protected *ebpf.MapSpec `ebpf:"protected"`
-	Scratch   *ebpf.MapSpec `ebpf:"scratch"`
-	Seen      *ebpf.MapSpec `ebpf:"seen"`
+	Allowed    *ebpf.MapSpec `ebpf:"allowed"`
+	Counted    *ebpf.MapSpec `ebpf:"counted"`
+	Events     *ebpf.MapSpec `ebpf:"events"`
+	Exempt     *ebpf.MapSpec `ebpf:"exempt"`
+	Identities *ebpf.MapSpec `ebpf:"identities"`
+	Lineages   *ebpf.MapSpec `ebpf:"lineages"`
+	Protected  *ebpf.MapSpec `ebpf:"protected"`
+	Scratch    *ebpf.MapSpec `ebpf:"scratch"`
+	Seen       *ebpf.MapSpec `ebpf:"seen"`
 }
 
 // bpfVariableSpecs contains global variables before they are loaded into the kernel.
@@ -207,13 +214,15 @@ func (o *bpfObjects) Close() error {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfMaps struct {
-	Allowed   *ebpf.Map `ebpf:"allowed"`
-	Counted   *ebpf.Map `ebpf:"counted"`
-	Events    *ebpf.Map `ebpf:"events"`
-	Lineages  *ebpf.Map `ebpf:"lineages"`
-	Protected *ebpf.Map `ebpf:"protected"`
-	Scratch   *ebpf.Map `ebpf:"scratch"`
-	Seen      *ebpf.Map `ebpf:"seen"`
+	Allowed    *ebpf.Map `ebpf:"allowed"`
+	Counted    *ebpf.Map `ebpf:"counted"`
+	Events     *ebpf.Map `ebpf:"events"`
+	Exempt     *ebpf.Map `ebpf:"exempt"`
+	Identities *ebpf.Map `ebpf:"identities"`
+	Lineages   *ebpf.Map `ebpf:"lineages"`
+	Protected  *ebpf.Map `ebpf:"protected"`
+	Scratch    *ebpf.Map `ebpf:"scratch"`
+	Seen       *ebpf.Map `ebpf:"seen"`
 }
 
 func (m *bpfMaps) Close() error {
@@ -221,6 +230,8 @@ func (m *bpfMaps) Close() error {
 		m.Allowed,
 		m.Counted,
 		m.Events,
+		m.Exempt,
+		m.Identities,
 		m.Lineages,
 		m.Protected,
 		m.Scratch,

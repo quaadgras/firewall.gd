@@ -15,12 +15,26 @@ import (
 const MaxChain = 32
 
 // ID names a file by filesystem and inode, as the kernel side sees it.
+//
+// In a lineage it can also be an identity: a number that the kernel side
+// makes up for an executable that is root's, and passes on to the file that
+// replaces it, so that the lineages it is in are the same after an update.
+// Dev is then IdentityDev.
 type ID struct {
 	Dev uint32 // kernel encoding: major<<20 | minor
 	Ino uint64
 }
 
+// IdentityDev is the Dev of an identity. No device has this number.
+const IdentityDev = 0xffffffff
+
+// Named reports whether id is an identity and not a file.
+func (id ID) Named() bool { return id.Dev == IdentityDev }
+
 func (id ID) String() string {
+	if id.Named() {
+		return fmt.Sprintf("identity:%x", id.Ino)
+	}
 	return fmt.Sprintf("%d:%d:%d", id.Dev>>20, id.Dev&0xfffff, id.Ino)
 }
 

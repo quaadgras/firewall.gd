@@ -20,6 +20,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 
 	"firewall.gd/internal/lineage"
 	"firewall.gd/internal/policy"
@@ -58,11 +59,13 @@ type guard struct {
 	seed    uint64 // secret for hashes of lineages
 	argsKey uint64 // secret for hashes of arguments
 
-	lineages, protected, allowed, countedMap *ebpf.Map
+	lineages, protected, allowed, countedMap, exemptMap, identityMap *ebpf.Map
 
 	// counted is the executables whose arguments are counted, as last
 	// given to the kernel.
 	counted map[lineage.ID]uint32
+	// exempt is the hashes of exempt lineages, as last given to the kernel.
+	exempt map[uint64]struct{}
 
 	mu     sync.Mutex
 	names  map[lineage.ID]string // executables and guarded files
@@ -81,6 +84,20 @@ func Run(ctx context.Context, opts Options) error {
 		args:   make(map[lineage.Link]argText),
 		warned: make(map[string]bool),
 		recent: make(map[reportKey]time.Time),
+	}
+	// The switch is read before anything else, the policy included: it is
+	// the way back from a policy that cannot be worked with.
+	switch bootSwitch() {
+	case "off":
+		g.log.Warn("not guarding: switched off by firewall.gd=off on the kernel command line")
+		<-ctx.Done()
+		return nil
+	case "report":
+		if opts.Enforce {
+			g.log.Warn("reporting, not enforcing: firewall.gd=report is on the kernel command line")
+			opts.Enforce = false
+			g.opts.Enforce = false
+		}
 	}
 	pol, err := policy.Load(opts.PolicyPath)
 	if err != nil {
@@ -143,6 +160,8 @@ func Run(ctx context.Context, opts Options) error {
 	g.protected = coll.Maps[bpfMapProtected]
 	g.allowed = coll.Maps[bpfMapAllowed]
 	g.countedMap = coll.Maps[bpfMapCounted]
+	g.exemptMap = coll.Maps[bpfMapExempt]
+	g.identityMap = coll.Maps[bpfMapIdentities]
 
 	// Lineages first: nothing is guarded until the tasks that are already
 	// running have one, and the guarded files are added last of all. The
@@ -216,6 +235,28 @@ func Run(ctx context.Context, opts Options) error {
 	}
 }
 
+// bootSwitch returns the value of firewall.gd= on the kernel command line,
+// which is set from the boot loader: "off" to not guard at all, "report" to
+// report where the daemon was told to enforce. It is the last of them if
+// there are several, and empty if there is none.
+func bootSwitch() string {
+	data, err := os.ReadFile("/proc/cmdline")
+	if err != nil {
+		return ""
+	}
+	return parseBootSwitch(string(data))
+}
+
+func parseBootSwitch(cmdline string) string {
+	value := ""
+	for _, field := range strings.Fields(cmdline) {
+		if v, ok := strings.CutPrefix(field, "firewall.gd="); ok {
+			value = v
+		}
+	}
+	return value
+}
+
 // warn logs a message the first time it is given.
 func (g *guard) warn(msg string) {
 	if !g.warned[msg] {
@@ -227,7 +268,7 @@ func (g *guard) warn(msg string) {
 // sync makes the kernel's maps hold what the policy resolves to now. The
 // guarded files are left out unless guarding is set.
 func (g *guard) sync(guarding bool) error {
-	c := g.policy.Compile(g.seed, g.argsKey)
+	c := g.policy.Compile(g.seed, g.argsKey, g.identify)
 	for _, w := range c.Warnings {
 		g.warn(w)
 	}
@@ -241,6 +282,12 @@ func (g *guard) sync(guarding bool) error {
 		return fmt.Errorf("updating counted arguments: %w", err)
 	}
 	g.counted = c.Counted
+	// A task is exempt from when one of its programs is started, and stays
+	// so: taking a lineage out of the policy is for what starts next.
+	if err := syncMap(g.exemptMap, c.Exempt, func(struct{}) uint8 { return 1 }); err != nil {
+		return fmt.Errorf("updating exempt lineages: %w", err)
+	}
+	g.exempt = c.Exempt
 	g.mu.Lock()
 	for id, name := range c.Names {
 		g.names[id] = name
@@ -258,23 +305,77 @@ func (g *guard) sync(guarding bool) error {
 	if !guarding {
 		return nil
 	}
-	protected := make(map[bpfExeId]bpfRule, len(c.Protected))
-	for id, t := range c.Protected {
-		protected[bpfExeId{Ino: id.Ino, Dev: id.Dev}] = bpfRule{Id: t.Rule, Mask: t.Mask}
+	// The guarded files are written as they were just resolved, and then
+	// resolved again to take out what is no longer guarded. The kernel moves
+	// a guard itself when a file is replaced: one resolution could put back
+	// the old file and take out the new one, if the file was replaced while
+	// it was made.
+	files := func(c *policy.Compiled) map[bpfExeId]bpfRule {
+		protected := make(map[bpfExeId]bpfRule, len(c.Protected))
+		for id, t := range c.Protected {
+			protected[bpfExeId{Ino: id.Ino, Dev: id.Dev}] = bpfRule{Id: t.Rule, Mask: t.Mask}
+		}
+		return protected
 	}
-	if err := syncMap(g.protected, protected, func(r bpfRule) bpfRule { return r }); err != nil {
+	same := func(r bpfRule) bpfRule { return r }
+	if err := putMap(g.protected, files(c), same); err != nil {
 		return fmt.Errorf("updating guarded files: %w", err)
+	}
+	again := g.policy.Compile(g.seed, g.argsKey, g.identify)
+	if err := syncMap(g.protected, files(again), same); err != nil {
+		return fmt.Errorf("updating guarded files: %w", err)
+	}
+	return nil
+}
+
+// identify returns what the executable at path is in a lineage: for one that
+// is root's, the identity that the kernel side has for it, which is made up
+// here if the executable has not been run yet. It is a policy.Identify.
+func (g *guard) identify(path string) (lineage.ID, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return lineage.ID{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	file := lineage.ID{Dev: unix.Major(st.Dev)<<20 | unix.Minor(st.Dev), Ino: st.Ino}
+	if st.Uid != 0 {
+		return file, nil
+	}
+	key := bpfExeId{Ino: file.Ino, Dev: file.Dev}
+	var identity uint64
+	err := g.identityMap.Lookup(&key, &identity)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		var fresh [8]byte
+		if _, err := rand.Read(fresh[:]); err != nil {
+			return lineage.ID{}, err
+		}
+		identity = binary.NativeEndian.Uint64(fresh[:])
+		err = g.identityMap.Update(&key, &identity, ebpf.UpdateNoExist)
+		if errors.Is(err, ebpf.ErrKeyExist) {
+			// It was run just now, and the kernel got there first.
+			err = g.identityMap.Lookup(&key, &identity)
+		}
+	}
+	if err != nil {
+		return lineage.ID{}, fmt.Errorf("identity of %s: %w", path, err)
+	}
+	return lineage.ID{Dev: lineage.IdentityDev, Ino: identity}, nil
+}
+
+// putMap adds want to m.
+func putMap[K comparable, W, V any](m *ebpf.Map, want map[K]W, value func(W) V) error {
+	for k, w := range want {
+		v := value(w)
+		if err := m.Put(&k, &v); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // syncMap makes m hold exactly the keys of want.
 func syncMap[K comparable, W, V any](m *ebpf.Map, want map[K]W, value func(W) V) error {
-	for k, w := range want {
-		v := value(w)
-		if err := m.Put(&k, &v); err != nil {
-			return err
-		}
+	if err := putMap(m, want, value); err != nil {
+		return err
 	}
 	var stale []K
 	var k K
