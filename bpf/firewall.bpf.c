@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// SPDX-License-Identifier: (GPL-2.0-only OR AGPL-3.0-only)
 //
 // firewall.gd kernel side: tracks the exec lineage of every task and checks
 // access to protected files against the lineages a policy allows.
@@ -12,7 +12,7 @@
 #include "bpf_helpers.h"
 #include "bpf_tracing.h"
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "GPL";
 
 #define MAX_CHAIN 32 // executables kept per lineage (a power of two)
 #define MAX_WALK 12  // directory levels checked above an opened file
