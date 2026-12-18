@@ -34,17 +34,19 @@ jobs:
       # The tests build the daemon and the guest from what is in the tree, so
       # the kernel side is generated first: what is tested is what would be
       # built, and not an object left in the repository.
-      #
-      # The kernel side is compiled against the headers of the system it is
-      # built on, and linux-libc-dev is what has asm/types.h, which the BPF
-      # helpers include. Without it clang stops at the first include.
       - name: the toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm linux-libc-dev
           clang --version
 
+      # The headers are in the multiarch directory, which a build for the host
+      # finds by itself, and a build for BPF does not: -target bpfel has no
+      # host to take a search path from. linux/types.h is in /usr/include and
+      # asks for asm/types.h, which is one level further in.
       - run: go generate ./...
+        env:
+          C_INCLUDE_PATH: /usr/include/x86_64-linux-gnu
 
       # A kernel without BPF LSM, or without qemu, would make the tests skip
       # rather than fail, and a skip is a green run that tested nothing. The
