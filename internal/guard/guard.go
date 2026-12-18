@@ -60,6 +60,8 @@ type guard struct {
 	seed    uint64 // secret for hashes of lineages
 	argsKey uint64 // secret for hashes of arguments
 
+	groups map[string]uint64 // a group's number, for as long as the daemon runs
+
 	lineages, protected, allowed, countedMap, exemptMap, identityMap *ebpf.Map
 	anchorsMap, resetsMap, envExceptMap, referenceMap, foreignMap    *ebpf.Map
 	descriptorsMap, entries                                          *ebpf.Map
@@ -98,6 +100,7 @@ func Run(ctx context.Context, opts Options) error {
 		log:    opts.Log,
 		names:  make(map[lineage.ID]string),
 		args:   make(map[lineage.Link]argText),
+		groups: make(map[string]uint64),
 		warned: make(map[string]bool),
 		recent: make(map[reportKey]time.Time),
 	}
@@ -309,7 +312,7 @@ func (g *guard) warn(msg string) {
 // sync makes the kernel's maps hold what the policy resolves to now. The
 // guarded files are left out unless guarding is set.
 func (g *guard) sync(guarding bool) error {
-	c := g.policy.Compile(g.seed, g.argsKey, g.identify)
+	c := g.policy.Compile(g.seed, g.argsKey, g.identify, g.identifyGroup)
 	for _, w := range c.Warnings {
 		g.warn(w)
 	}
@@ -414,7 +417,7 @@ func (g *guard) sync(guarding bool) error {
 	if err := syncMap(g.entries, entries, same); err != nil {
 		return fmt.Errorf("updating guarded names: %w", err)
 	}
-	again := g.policy.Compile(g.seed, g.argsKey, g.identify)
+	again := g.policy.Compile(g.seed, g.argsKey, g.identify, g.identifyGroup)
 	if err := syncMap(g.protected, files(again), same); err != nil {
 		return fmt.Errorf("updating guarded files: %w", err)
 	}
@@ -452,6 +455,49 @@ func (g *guard) identify(path string) (lineage.ID, error) {
 		return lineage.ID{}, fmt.Errorf("identity of %s: %w", path, err)
 	}
 	return lineage.ID{Dev: lineage.IdentityDev, Ino: identity}, nil
+}
+
+// identifyGroup writes one number under every member's file key, so the
+// kernel sees them as one executable. It is a policy.IdentifyGroup.
+//
+// Every member is statted and checked before any is written, so a member
+// that is not root's, or one that has gone, leaves the group unwritten
+// rather than half of it carrying the group number.
+func (g *guard) identifyGroup(name string, files []string) (lineage.ID, error) {
+	number, ok := g.groups[name]
+	if !ok {
+		var fresh [8]byte
+		if _, err := rand.Read(fresh[:]); err != nil {
+			return lineage.ID{}, err
+		}
+		number = binary.NativeEndian.Uint64(fresh[:])
+		g.groups[name] = number
+	}
+	keys := make([]bpfExeId, 0, len(files))
+	for _, path := range files {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			return lineage.ID{}, &os.PathError{Op: "stat", Path: path, Err: err}
+		}
+		if st.Uid != 0 {
+			return lineage.ID{}, fmt.Errorf("group %q: %s is not root's", name, path)
+		}
+		keys = append(keys, bpfExeId{Ino: st.Ino, Dev: unix.Major(st.Dev)<<20 | unix.Minor(st.Dev)})
+	}
+	for i, key := range keys {
+		var old uint64
+		err := g.identityMap.Lookup(&key, &old)
+		switch {
+		case err == nil && old != number:
+			g.warn(fmt.Sprintf("%s is now group %q: tasks already running from it have lineages the policy no longer matches", files[i], name))
+		case err != nil && !errors.Is(err, ebpf.ErrKeyNotExist):
+			return lineage.ID{}, fmt.Errorf("identity of %s: %w", files[i], err)
+		}
+		if err := g.identityMap.Update(&key, &number, ebpf.UpdateAny); err != nil {
+			return lineage.ID{}, fmt.Errorf("identity of %s: %w", files[i], err)
+		}
+	}
+	return lineage.ID{Dev: lineage.IdentityDev, Ino: number}, nil
 }
 
 // putMap adds want to m.

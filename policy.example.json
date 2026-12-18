@@ -3,6 +3,9 @@
     "/usr/bin/go": 1,
     "/usr/bin/git": 1
   },
+  "groups": {
+    "sh": ["/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash"]
+  },
   "rules": [
     {
       "name": "ssh-keys",

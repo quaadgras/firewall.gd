@@ -86,7 +86,7 @@ func check(args []string) error {
 	if err != nil {
 		return err
 	}
-	c := p.Compile(0, 0, policy.FileIdentity)
+	c := p.Compile(0, 0, policy.FileIdentity, policy.FileGroupIdentity)
 	for _, w := range c.Warnings {
 		fmt.Println("warning:", w)
 	}

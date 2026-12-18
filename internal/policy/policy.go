@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"firewall.gd/internal/lineage"
 )
@@ -32,6 +34,10 @@ type Policy struct {
 	// ones the program was started with, and have to end within the first
 	// 256 bytes of its command line.
 	Args map[string]int `json:"args"`
+	// Groups names sets of root's executables that are one link in a lineage:
+	// what any member is, everywhere, is its group. A chain element or args key
+	// without a leading "/" names a group. A member's path elsewhere means the group.
+	Groups map[string][]string `json:"groups"`
 	// Exempt lists lineages that no rule applies to, nor to anything they
 	// start: a way in to repair a policy that refuses too much, such as a
 	// login on the console. Everything run from one is trusted with all
@@ -196,9 +202,35 @@ func (p *Policy) validate() error {
 	if len(p.Rules) == 0 {
 		return errors.New("no rules")
 	}
+	member := make(map[string]string)
+	for name, files := range p.Groups {
+		if name == "" || strings.HasPrefix(name, "/") {
+			return fmt.Errorf("groups: %q is not a group name: it cannot be empty or start with /", name)
+		}
+		if len(files) == 0 {
+			return fmt.Errorf("groups: %s has no members", name)
+		}
+		for _, f := range files {
+			if !filepath.IsAbs(f) {
+				return fmt.Errorf("groups: %s: %q is not an absolute path", name, f)
+			}
+			if other, ok := member[f]; ok && other != name {
+				return fmt.Errorf("groups: %s is in both %s and %s", f, other, name)
+			}
+			member[f] = name
+			var st syscall.Stat_t
+			if err := syscall.Stat(f, &st); err == nil && st.Uid != 0 {
+				return fmt.Errorf("groups: %s: %s is not root's", name, f)
+			}
+		}
+	}
 	for exe, n := range p.Args {
-		if !filepath.IsAbs(exe) {
-			return fmt.Errorf("args: executable %q is not an absolute path", exe)
+		_, isGroup := p.Groups[exe]
+		if !isGroup && !filepath.IsAbs(exe) {
+			return fmt.Errorf("args: executable %q is neither an absolute path nor a group", exe)
+		}
+		if g, ok := member[exe]; ok {
+			return fmt.Errorf("args: %s is in group %s: count its arguments by the group's name", exe, g)
 		}
 		if n < 1 || n > lineage.MaxArgs {
 			return fmt.Errorf("args: %s counts %d arguments, it can count 1 to %d", exe, n, lineage.MaxArgs)
@@ -294,10 +326,21 @@ func (p *Policy) validateChain(chain []Exe) error {
 		return fmt.Errorf("a lineage of %d executables, the most is %d", len(chain), lineage.MaxChain)
 	}
 	for _, exe := range chain {
-		if !filepath.IsAbs(exe.Path) {
-			return fmt.Errorf("executable %q is not an absolute path", exe.Path)
+		if _, isGroup := p.Groups[exe.Path]; !isGroup && !filepath.IsAbs(exe.Path) {
+			return fmt.Errorf("executable %q is neither an absolute path nor a group", exe.Path)
 		}
 		n, counted := p.Args[exe.Path]
+		// A member path is what its group is, so arguments are counted by
+		// the group's name, and not by the path.
+		for group, members := range p.Groups {
+			if !slices.Contains(members, exe.Path) {
+				continue
+			}
+			if len(exe.Args) > 0 {
+				return fmt.Errorf("%s is in group %q: give arguments by the group's name, %q", exe.Path, group, group)
+			}
+			break
+		}
 		switch {
 		case len(exe.Args) > 0 && !counted:
 			return fmt.Errorf("%s is given arguments, but args does not count any for it", exe.Path)
@@ -406,11 +449,21 @@ func FileIdentity(path string) (lineage.ID, error) {
 	return lineage.Stat(path)
 }
 
+// IdentifyGroup makes files one identity, and returns it.
+type IdentifyGroup func(name string, files []string) (lineage.ID, error)
+
+// FileGroupIdentity is an IdentifyGroup for checking a policy without the kernel side.
+func FileGroupIdentity(name string, files []string) (lineage.ID, error) {
+	h := fnv.New64a()
+	h.Write([]byte(name))
+	return lineage.ID{Dev: lineage.IdentityDev, Ino: h.Sum64()}, nil
+}
+
 // Compile resolves the policy's paths. seed is the daemon's secret for
 // hashes of lineages, and key for those of arguments. A path that cannot be
 // resolved is left out with a warning: a file that does not exist yet is not
 // guarded, and a lineage with a missing executable matches nothing.
-func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
+func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGroup) *Compiled {
 	c := &Compiled{
 		Protected:      make(map[lineage.ID]Target),
 		Entries:        make(map[Entry]Target),
@@ -434,12 +487,25 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		err error
 	}
 	identities := make(map[string]result)
+	// A file that is a member of a group is what the group is, however
+	// the policy names it. The groups block fills this before anything
+	// else looks a path up, and a name not in it is not a member.
+	memberOf := make(map[lineage.ID]string)
 	identity := func(where, path string) (lineage.ID, error) {
 		if r, ok := identities[path]; ok {
 			return r.id, r.err
 		}
 		var r result
 		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			if id, err := lineage.Stat(resolved); err == nil {
+				if group, ok := memberOf[id]; ok {
+					if r, ok := identities[group]; ok {
+						return r.id, r.err
+					}
+				}
+			}
+		}
 		if err == nil {
 			r.id, err = identify(resolved)
 		}
@@ -456,12 +522,68 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		return r.id, r.err
 	}
 
+	// Groups first: what a member is, everywhere, is its group. The
+	// members are kept by file, so a second name for the same file is
+	// what the group is too.
+	owner := memberOf
+	for _, name := range slices.Sorted(maps.Keys(p.Groups)) {
+		var files, paths []string
+		for _, m := range p.Groups[name] {
+			resolved, err := filepath.EvalSymlinks(m)
+			if err == nil {
+				var id lineage.ID
+				if id, err = lineage.Stat(resolved); err == nil {
+					if other, ok := owner[id]; ok && other != name {
+						warn("group %q: %s is the same file as a member of group %q, which wins", name, m, other)
+						continue
+					}
+					owner[id] = name
+				}
+			}
+			if err != nil {
+				warn("group %q: %v: it is not in the group until it exists", name, err)
+				continue
+			}
+			if err := lineage.Untrusted(resolved); err != nil {
+				warn("group %q trusts %s, which a user other than root can change: %v", name, m, err)
+			}
+			files, paths = append(files, resolved), append(paths, m)
+		}
+		if len(files) == 0 {
+			identities[name] = result{err: fmt.Errorf("group %q has no member that exists", name)}
+			continue
+		}
+		id, err := group(name, files)
+		identities[name] = result{id: id, err: err}
+		if err != nil {
+			continue
+		}
+		c.Names[id] = name
+		// By the path as listed, and by the path it resolves to, so a
+		// second name for the same file is what the group is too.
+		for _, m := range paths {
+			identities[m] = result{id: id}
+			if resolved, err := filepath.EvalSymlinks(m); err == nil {
+				identities[resolved] = result{id: id}
+			}
+		}
+	}
+
 	// Sorted, so that warnings come in the same order every time.
 	for _, exe := range slices.Sorted(maps.Keys(p.Args)) {
+		// A path to a member, by a second name for the same file, is what
+		// the group is, so it is counted by the group's name, not by the
+		// path.
 		id, err := identity("args", exe)
 		if err != nil {
-			warn("args: %v: its arguments are not counted until it exists", err)
+			warn("args: %s: %v: its arguments are not counted until it exists", exe, err)
 			continue
+		}
+		if _, isGroup := p.Groups[exe]; !isGroup {
+			if group, ok := c.Names[id]; ok && p.Groups[group] != nil {
+				warn("args: %s is in group %q: count its arguments by the group's name, %q", exe, group, group)
+				continue
+			}
 		}
 		// Two names for one file: the kernel side can count only one way.
 		c.Counted[id] = max(c.Counted[id], uint32(p.Args[exe]))
@@ -478,6 +600,11 @@ func (p *Policy) Compile(seed, key uint64, identify Identify) *Compiled {
 		if _, counted := c.Counted[id]; counted {
 			l.Args = lineage.HashArgs(key, exe.Args, false)
 		} else if len(exe.Args) > 0 {
+			// A member of a group is what the group is, so its arguments
+			// are counted by the group's name, and not by the path.
+			if group, ok := c.Names[id]; ok && p.Groups[group] != nil {
+				return lineage.Link{}, fmt.Errorf("%s is in group %q: give arguments by the group's name, %q", exe.Path, group, group)
+			}
 			// validate saw args count it, and since then it is gone.
 			return lineage.Link{}, fmt.Errorf("the arguments of %s are not counted", exe.Path)
 		}
