@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,8 +36,11 @@ type Policy struct {
 	// 256 bytes of its command line.
 	Args map[string]int `json:"args"`
 	// Groups names sets of root's executables that are one link in a lineage:
-	// what any member is, everywhere, is its group. A chain element or args key
-	// without a leading "/" names a group. A member's path elsewhere means the group.
+	// what any member is, everywhere, is its group. Members are bare names,
+	// looked up on the PATH of the process that compiles the policy (root's
+	// for the daemon); only root's files are members. A chain element or args
+	// key without a leading "/" names a group. An absolute path to a
+	// member's file elsewhere means the group.
 	Groups map[string][]string `json:"groups"`
 	// Exempt lists lineages that no rule applies to, nor to anything they
 	// start: a way in to repair a policy that refuses too much, such as a
@@ -210,27 +214,26 @@ func (p *Policy) validate() error {
 		if len(files) == 0 {
 			return fmt.Errorf("groups: %s has no members", name)
 		}
-		for _, f := range files {
-			if !filepath.IsAbs(f) {
-				return fmt.Errorf("groups: %s: %q is not an absolute path", name, f)
+		for _, m := range files {
+			if m == "" || strings.Contains(m, "/") {
+				return fmt.Errorf("groups: %s: %q is not a bare name: a member is a name looked up on root's PATH", name, m)
 			}
-			if other, ok := member[f]; ok && other != name {
-				return fmt.Errorf("groups: %s is in both %s and %s", f, other, name)
+			if other, ok := member[m]; ok && other != name {
+				return fmt.Errorf("groups: %s is in both %s and %s", m, other, name)
 			}
-			member[f] = name
-			var st syscall.Stat_t
-			if err := syscall.Stat(f, &st); err == nil && st.Uid != 0 {
-				return fmt.Errorf("groups: %s: %s is not root's", name, f)
+			if _, isGroup := p.Groups[m]; isGroup && m != name {
+				return fmt.Errorf("groups: %s: %s is the name of another group", name, m)
 			}
+			member[m] = name
 		}
 	}
 	for exe, n := range p.Args {
 		_, isGroup := p.Groups[exe]
+		if g, ok := member[exe]; ok && !isGroup {
+			return fmt.Errorf("args: %s is in group %s: count its arguments by the group's name", exe, g)
+		}
 		if !isGroup && !filepath.IsAbs(exe) {
 			return fmt.Errorf("args: executable %q is neither an absolute path nor a group", exe)
-		}
-		if g, ok := member[exe]; ok {
-			return fmt.Errorf("args: %s is in group %s: count its arguments by the group's name", exe, g)
 		}
 		if n < 1 || n > lineage.MaxArgs {
 			return fmt.Errorf("args: %s counts %d arguments, it can count 1 to %d", exe, n, lineage.MaxArgs)
@@ -326,21 +329,17 @@ func (p *Policy) validateChain(chain []Exe) error {
 		return fmt.Errorf("a lineage of %d executables, the most is %d", len(chain), lineage.MaxChain)
 	}
 	for _, exe := range chain {
-		if _, isGroup := p.Groups[exe.Path]; !isGroup && !filepath.IsAbs(exe.Path) {
-			return fmt.Errorf("executable %q is neither an absolute path nor a group", exe.Path)
+		if _, isGroup := p.Groups[exe.Path]; !isGroup {
+			for group, members := range p.Groups {
+				if slices.Contains(members, exe.Path) {
+					return fmt.Errorf("%s is in group %q: write the group's name, %q", exe.Path, group, group)
+				}
+			}
+			if !filepath.IsAbs(exe.Path) {
+				return fmt.Errorf("executable %q is neither an absolute path nor a group", exe.Path)
+			}
 		}
 		n, counted := p.Args[exe.Path]
-		// A member path is what its group is, so arguments are counted by
-		// the group's name, and not by the path.
-		for group, members := range p.Groups {
-			if !slices.Contains(members, exe.Path) {
-				continue
-			}
-			if len(exe.Args) > 0 {
-				return fmt.Errorf("%s is in group %q: give arguments by the group's name, %q", exe.Path, group, group)
-			}
-			break
-		}
 		switch {
 		case len(exe.Args) > 0 && !counted:
 			return fmt.Errorf("%s is given arguments, but args does not count any for it", exe.Path)
@@ -459,6 +458,28 @@ func FileGroupIdentity(name string, files []string) (lineage.ID, error) {
 	return lineage.ID{Dev: lineage.IdentityDev, Ino: h.Sum64()}, nil
 }
 
+// lookMember finds a group member on this process's PATH: for the daemon,
+// root's, as it was started. Only a file of root's is a member.
+func lookMember(m string) (found, resolved string, err error) {
+	if found, err = exec.LookPath(m); err != nil {
+		return "", "", err
+	}
+	if !filepath.IsAbs(found) {
+		return "", "", fmt.Errorf("%s is found at %s, which is not an absolute path", m, found)
+	}
+	if resolved, err = filepath.EvalSymlinks(found); err != nil {
+		return "", "", err
+	}
+	var st syscall.Stat_t
+	if err = syscall.Stat(resolved, &st); err != nil {
+		return "", "", err
+	}
+	if st.Uid != 0 {
+		return "", "", fmt.Errorf("%s is %s, which is not root's", m, resolved)
+	}
+	return found, resolved, nil
+}
+
 // Compile resolves the policy's paths. seed is the daemon's secret for
 // hashes of lineages, and key for those of arguments. A path that cannot be
 // resolved is left out with a warning: a file that does not exist yet is not
@@ -529,25 +550,25 @@ func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGrou
 	for _, name := range slices.Sorted(maps.Keys(p.Groups)) {
 		var files, paths []string
 		for _, m := range p.Groups[name] {
-			resolved, err := filepath.EvalSymlinks(m)
-			if err == nil {
-				var id lineage.ID
-				if id, err = lineage.Stat(resolved); err == nil {
-					if other, ok := owner[id]; ok && other != name {
-						warn("group %q: %s is the same file as a member of group %q, which wins", name, m, other)
-						continue
-					}
-					owner[id] = name
-				}
-			}
+			found, resolved, err := lookMember(m)
 			if err != nil {
-				warn("group %q: %v: it is not in the group until it exists", name, err)
+				warn("group %q: %v: it is not in the group", name, err)
 				continue
 			}
-			if err := lineage.Untrusted(resolved); err != nil {
-				warn("group %q trusts %s, which a user other than root can change: %v", name, m, err)
+			id, err := lineage.Stat(resolved)
+			if err != nil {
+				warn("group %q: %v: it is not in the group", name, err)
+				continue
 			}
-			files, paths = append(files, resolved), append(paths, m)
+			if other, ok := owner[id]; ok && other != name {
+				warn("group %q: %s is the same file as a member of group %q, which wins", name, m, other)
+				continue
+			}
+			owner[id] = name
+			if err := lineage.Untrusted(resolved); err != nil {
+				warn("group %q trusts %s, which a user other than root can change: %v", name, found, err)
+			}
+			files, paths = append(files, resolved), append(paths, found)
 		}
 		if len(files) == 0 {
 			identities[name] = result{err: fmt.Errorf("group %q has no member that exists", name)}

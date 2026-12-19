@@ -460,6 +460,8 @@ func (g *guard) identify(path string) (lineage.ID, error) {
 // identifyGroup writes one number under every member's file key, so the
 // kernel sees them as one executable. It is a policy.IdentifyGroup.
 //
+// The files arrive resolved from root's PATH and already checked to be
+// root's; the re-check here guards against a file replaced in between.
 // Every member is statted and checked before any is written, so a member
 // that is not root's, or one that has gone, leaves the group unwritten
 // rather than half of it carrying the group number.
