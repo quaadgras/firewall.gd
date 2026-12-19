@@ -45,7 +45,8 @@
       "guard": ["read", "write"],
       "allow": [
         [["TERMINAL"], ["SHELL"], "ssh"],
-        [["TERMINAL"], ["SHELL"], "git"]
+        [["TERMINAL"], ["SHELL"], "git"],
+        [["TERMINAL"], ["SHELL"], "git", "ssh"]
       ]
     },
     {
