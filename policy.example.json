@@ -1,18 +1,52 @@
 {
   "args": {
-    "/usr/bin/go": 1,
-    "/usr/bin/git": 1
+    "TERMINAL": 1,
+    "SHELL": 1,
+    "/usr/bin/go": 1
   },
   "groups": {
     "SHELL": ["sh", "bash", "dash"],
-    "EDITOR": ["micro", "vim", "nvim", "nano", "emacs", "hx", "vi", "nvi"]
+    "EDITOR": ["micro", "vim", "nvim", "nano", "emacs", "hx", "vi", "nvi"],
+    "TERMINAL": ["cosmic-term"]
+  },
+  "reset": [["TERMINAL"]],
+  "environment": {
+    "of": [
+      "/usr/bin/runit",
+      "/usr/bin/runsvdir",
+      "/usr/bin/runsv",
+      "/usr/bin/greetd",
+      "/usr/bin/greetd",
+      "/usr/bin/dbus-run-session",
+      "/usr/local/bin/cosmic-session",
+      "/usr/local/bin/cosmic-panel"
+    ],
+    "except": [
+      "XDG_ACTIVATION_TOKEN",
+      "DESKTOP_STARTUP_ID",
+      "TERM",
+      "COLORTERM",
+      "X_MINIMIZE_APPLET",
+      "X_PRIVILEGED_WAYLAND_SOCKET",
+      "COSMIC_PANEL_ANCHOR",
+      "COSMIC_PANEL_BACKGROUND",
+      "COSMIC_PANEL_NAME",
+      "COSMIC_PANEL_OUTPUT",
+      "COSMIC_PANEL_PADDING_OVERLAP",
+      "COSMIC_PANEL_SIZE",
+      "COSMIC_PANEL_SPACING"
+    ],
+    "descriptors": "any"
   },
   "rules": [
     {
       "name": "ssh-keys",
       "paths": ["/home/USER/.ssh"],
       "guard": ["read", "write"],
-      "allow": []
+      "allow": [
+        [["TERMINAL"], ["SHELL"], "ssh"],
+        [["TERMINAL"], ["SHELL"], "git"]
+      ]
     },
     {
       "name": "shell-startup",
@@ -20,11 +54,20 @@
         "/home/USER/.profile",
         "/home/USER/.bashrc",
         "/home/USER/.bash_profile",
+        "/home/USER/.bash_login",
+        "/home/USER/.bash_logout",
+        "/home/USER/.inputrc",
+        "/home/USER/.bash_aliases",
+        "/home/USER/.pam_environment",
+        "/home/USER/.xprofile",
+        "/home/USER/.config/environment.d",
+        "/home/USER/.config/cosmic/com.system76.CosmicTerm",
+        "/home/USER/.config/autostart",
         "/home/USER/.config/fish",
         "/home/USER/.config/micro"
       ],
       "guard": ["write"],
-      "allow": []
+      "allow": [[["TERMINAL"], ["SHELL"], "EDITOR"]]
     }
   ]
 }

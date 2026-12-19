@@ -39,7 +39,8 @@ type Policy struct {
 	// what any member is, everywhere, is its group. Members are bare names,
 	// looked up on the PATH of the process that compiles the policy (root's
 	// for the daemon); only root's files are members. A chain element or args
-	// key without a leading "/" names a group. An absolute path to a
+	// key without a leading "/" names a group if one has that name, and
+	// otherwise a bare name looked up on root's PATH. An absolute path to a
 	// member's file elsewhere means the group.
 	Groups map[string][]string `json:"groups"`
 	// Exempt lists lineages that no rule applies to, nor to anything they
@@ -232,8 +233,8 @@ func (p *Policy) validate() error {
 		if g, ok := member[exe]; ok && !isGroup {
 			return fmt.Errorf("args: %s is in group %s: count its arguments by the group's name", exe, g)
 		}
-		if !isGroup && !filepath.IsAbs(exe) {
-			return fmt.Errorf("args: executable %q is neither an absolute path nor a group", exe)
+		if !isGroup && !filepath.IsAbs(exe) && (exe == "" || strings.Contains(exe, "/")) {
+			return fmt.Errorf("args: executable %q is neither an absolute path, a group, nor a bare name", exe)
 		}
 		if n < 1 || n > lineage.MaxArgs {
 			return fmt.Errorf("args: %s counts %d arguments, it can count 1 to %d", exe, n, lineage.MaxArgs)
@@ -335,8 +336,8 @@ func (p *Policy) validateChain(chain []Exe) error {
 					return fmt.Errorf("%s is in group %q: write the group's name, %q", exe.Path, group, group)
 				}
 			}
-			if !filepath.IsAbs(exe.Path) {
-				return fmt.Errorf("executable %q is neither an absolute path nor a group", exe.Path)
+			if !filepath.IsAbs(exe.Path) && (exe.Path == "" || strings.Contains(exe.Path, "/")) {
+				return fmt.Errorf("executable %q is neither an absolute path, a group, nor a bare name", exe.Path)
 			}
 		}
 		n, counted := p.Args[exe.Path]
@@ -517,7 +518,15 @@ func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGrou
 			return r.id, r.err
 		}
 		var r result
-		resolved, err := filepath.EvalSymlinks(path)
+		var resolved string
+		var err error
+		if filepath.IsAbs(path) {
+			resolved, err = filepath.EvalSymlinks(path)
+		} else {
+			// A bare name is looked up on this process's PATH, as a
+			// group member is: only a file of root's is a member.
+			_, resolved, err = lookMember(path)
+		}
 		if err == nil {
 			if id, err := lineage.Stat(resolved); err == nil {
 				if group, ok := memberOf[id]; ok {
