@@ -36,10 +36,11 @@ const (
 //
 // A path that starts with "~/", in a rule, a program or a lineage, is in the
 // home of each user who logs in: each one whose uid is 1000 or more, other
-// than nobody, and who has a home. A rule or program that names one is a rule
-// or program for each of those users, with the paths and lineages of that
-// user's home, as a lineage that names one is a lineage for each. Root's home
-// is named as it is, /root.
+// than nobody, and who has a home. A rule or program with a path in one is a
+// rule or program for each of those users, with the paths and lineages of
+// that user's home. Elsewhere, a lineage that names one is a lineage for each:
+// a rule on the system's files allows each user's. Root's home is named as it
+// is, /root.
 type Policy struct {
 	// Args names the executables whose first arguments are part of what
 	// they are in a lineage, and how many of them: {"/usr/bin/go": 1} makes
@@ -207,12 +208,15 @@ func (p *Policy) namesHomes() bool {
 }
 
 // expand makes what names "~/" a rule, program or lineage of each home. A
-// rule's paths and lineages are of one home at a time, so what one user's
-// program may do is to that user's files.
+// rule with paths in a home is one of each home, whose lineages are of that
+// home too, so what one user's program may do is to that user's files. A rule
+// whose paths are not in a home is one rule, with a lineage of each home for
+// each lineage that names one.
 func (p *Policy) expand(homes []Home) {
 	var rules []Rule
 	for _, r := range p.Rules {
-		if !namesHome(r.Paths, r.Allow) {
+		if !slices.ContainsFunc(r.Paths, inHome) {
+			r.Allow = chainsOfHomes(r.Allow, homes)
 			rules = append(rules, r)
 			continue
 		}
@@ -228,7 +232,8 @@ func (p *Policy) expand(homes []Home) {
 	p.Rules = rules
 	var programs []Program
 	for _, prog := range p.Programs {
-		if !namesHome(prog.Paths, prog.Allow) {
+		if !slices.ContainsFunc(prog.Paths, inHome) {
+			prog.Allow = chainsOfHomes(prog.Allow, homes)
 			programs = append(programs, prog)
 			continue
 		}
