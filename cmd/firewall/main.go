@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"firewall.gd/internal/doctor"
@@ -91,6 +92,9 @@ func check(args []string) error {
 		fmt.Println("warning:", w)
 	}
 	fmt.Printf("%d rules guard %d files and directories, and allow %d lineages\n", len(p.Rules), len(c.Protected), len(c.Allowed))
+	for _, prog := range p.Programs {
+		fmt.Printf("program %q is written only by itself and %d lineages: %s\n", prog.Name, len(prog.Allow), strings.Join(prog.Paths, ", "))
+	}
 	fmt.Printf("%d names are guarded or lead to what is\n", len(c.Entries))
 	if len(c.Exempt) > 0 {
 		fmt.Printf("%d lineages are exempt from every rule\n", len(c.Exempt))

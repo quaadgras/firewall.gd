@@ -39,6 +39,7 @@ const (
 
 	accessUntracked = 1
 	accessDenied    = 2
+	accessMade      = 4
 )
 
 var opNames = map[uint32]string{1: "open", 2: "unlink", 3: "rename", 4: "create", 5: "connect", 6: "use", 7: "mkdir", 8: "rmdir", 9: "symlink", 10: "link", 11: "mknod", 12: "change"}
@@ -218,8 +219,8 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 		rule = "desktop"
 	} else if e.Rule == rulePath {
 		rule = "path"
-	} else if int(e.Rule) < len(g.policy.Rules) {
-		rule = g.policy.Rules[e.Rule].Name
+	} else if name, ok := g.policy.RuleName(e.Rule); ok {
+		rule = name
 	}
 	g.mu.Unlock()
 
@@ -243,6 +244,8 @@ func (g *guard) onAccess(e *bpfAccessEvent) {
 		"lineage", chain,
 	}
 	switch {
+	case e.Flags&accessMade != 0:
+		attrs = append(attrs, "note", "the file is put in place in the program, and was not made by the program or a lineage it allows, or was written by another since")
 	case e.Flags&accessUntracked != 0:
 		attrs = append(attrs, "note", "the task has no lineage: it started while the daemon was starting")
 	case depth > lineage.MaxChain:
@@ -278,12 +281,30 @@ func mappedPath(pid uint32, id lineage.ID) string {
 	return ""
 }
 
-// onForeign reports a program of root's that has mapped a file that is not
-// root's as code, and learns the name of the file for the lineages that it is
-// a link of from then on.
+// onForeign reports a program of root's, or of the policy, that has mapped a
+// file that is not its own as code, or been given a debugger, and learns the
+// name of the file for the lineages that it is a link of from then on.
 func (g *guard) onForeign(e *bpfForeignEvent) {
 	id := lineage.ID{Dev: e.File.Dev, Ino: e.File.Ino}
 	exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", e.Pid))
+	if e.By != 0 {
+		// The file is the debugger's executable.
+		path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", e.By))
+		g.mu.Lock()
+		if err == nil {
+			if got, err := lineage.Stat(path); err == nil && got == id {
+				g.names[id] = path
+			}
+		}
+		if known, ok := g.names[id]; ok {
+			path = known
+		} else if err != nil {
+			path = "?" + id.String()
+		}
+		g.mu.Unlock()
+		g.log.Warn("debugged", "pid", e.Pid, "exe", exe, "debugger", e.By, "file", path)
+		return
+	}
 	// The kernel side reports the file as it is about to be mapped.
 	path := mappedPath(e.Pid, id)
 	for i := 0; path == "" && i < 5; i++ {

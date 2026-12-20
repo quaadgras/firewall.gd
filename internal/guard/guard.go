@@ -425,20 +425,22 @@ func (g *guard) sync(guarding bool) error {
 }
 
 // identify returns what the executable at path is in a lineage: for one that
-// is root's, the identity that the kernel side has for it, which is made up
-// here if the executable has not been run yet. It is a policy.Identify.
+// is root's, or part of a program of the policy, the identity that the kernel
+// side has for it, which is made up here if the executable has not been run
+// yet. Any other file that the kernel side has an identity for, which an
+// update passed on to it, is that identity too. It is a policy.Identify.
 func (g *guard) identify(path string) (lineage.ID, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
 		return lineage.ID{}, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
 	file := lineage.ID{Dev: unix.Major(st.Dev)<<20 | unix.Minor(st.Dev), Ino: st.Ino}
-	if st.Uid != 0 {
-		return file, nil
-	}
 	key := bpfExeId{Ino: file.Ino, Dev: file.Dev}
 	var identity uint64
 	err := g.identityMap.Lookup(&key, &identity)
+	if errors.Is(err, ebpf.ErrKeyNotExist) && st.Uid != 0 && !g.policy.InProgram(path) {
+		return file, nil
+	}
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		var fresh [8]byte
 		if _, err := rand.Read(fresh[:]); err != nil {

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -25,9 +27,19 @@ const (
 	// Pin is in the mask of a name that leads to something guarded: the
 	// name is not made, removed, moved or replaced.
 	Pin = 4
+	// Self is in the mask of what a program guards: the program may write
+	// it, as an update does.
+	Self = 8
 )
 
 // Policy is the whole policy file.
+//
+// A path that starts with "~/", in a rule, a program or a lineage, is in the
+// home of each user who logs in: each one whose uid is 1000 or more, other
+// than nobody, and who has a home. A rule or program that names one is a rule
+// or program for each of those users, with the paths and lineages of that
+// user's home, as a lineage that names one is a lineage for each. Root's home
+// is named as it is, /root.
 type Policy struct {
 	// Args names the executables whose first arguments are part of what
 	// they are in a lineage, and how many of them: {"/usr/bin/go": 1} makes
@@ -57,10 +69,194 @@ type Policy struct {
 	// Environment says what the environment of a reset point has to be.
 	Environment *Environment `json:"environment"`
 	Rules       []Rule       `json:"rules"`
+	// Programs are executables that are not root's, which the policy
+	// trusts as if they were: they are written by nothing but themselves
+	// and the lineages that may install them.
+	Programs []Program `json:"programs"`
 	// Desktop keeps what a compositor gives only to some of its clients,
 	// such as typing as a keyboard and seeing the screen, from programs
 	// that are not of the desktop.
 	Desktop *Desktop `json:"desktop"`
+
+	// notes are said of the policy when it is compiled: what "~/" came to.
+	notes []string
+}
+
+// PasswdFile is where the users whose homes "~/" stands for are read from.
+var PasswdFile = "/etc/passwd"
+
+// Home is the home of a user who logs in.
+type Home struct {
+	User, Dir string
+}
+
+// Homes returns the homes that "~/" stands for, read from PasswdFile. A
+// system with no such file has no users who log in.
+func Homes() ([]Home, error) {
+	data, err := os.ReadFile(PasswdFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var homes []Home
+	for _, line := range strings.Split(string(data), "\n") {
+		// name:password:uid:gid:gecos:home:shell
+		f := strings.Split(line, ":")
+		if len(f) < 7 {
+			continue
+		}
+		uid, err := strconv.Atoi(f[2])
+		if err != nil || uid < 1000 || uid == 65534 {
+			continue
+		}
+		dir := filepath.Clean(f[5])
+		if !filepath.IsAbs(dir) || dir == "/" {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		homes = append(homes, Home{User: f[0], Dir: dir})
+	}
+	return homes, nil
+}
+
+// inHome reports whether path is in the home that "~/" stands for.
+func inHome(path string) bool {
+	return path == "~" || strings.HasPrefix(path, "~/")
+}
+
+// isPath reports whether path names a file, absolutely or in a home.
+func isPath(path string) bool {
+	return filepath.IsAbs(path) || inHome(path)
+}
+
+// ofHome returns path with "~" made the home dir.
+func ofHome(path, dir string) string {
+	if inHome(path) {
+		return dir + path[1:]
+	}
+	return path
+}
+
+// chainInHome reports whether a lineage names a home.
+func chainInHome(chain []Exe) bool {
+	return slices.ContainsFunc(chain, func(exe Exe) bool { return inHome(exe.Path) })
+}
+
+func chainOfHome(chain []Exe, dir string) []Exe {
+	out := make([]Exe, len(chain))
+	for i, exe := range chain {
+		out[i] = Exe{Path: ofHome(exe.Path, dir), Args: exe.Args}
+	}
+	return out
+}
+
+// chainsOfHomes returns the lineages, each that names a home once for each
+// of homes.
+func chainsOfHomes(chains [][]Exe, homes []Home) [][]Exe {
+	var out [][]Exe
+	for _, chain := range chains {
+		if !chainInHome(chain) {
+			out = append(out, chain)
+			continue
+		}
+		for _, h := range homes {
+			out = append(out, chainOfHome(chain, h.Dir))
+		}
+	}
+	return out
+}
+
+// inHomes returns the paths, and the lineages, with "~" made dir.
+func inHomes(paths []string, chains [][]Exe, dir string) ([]string, [][]Exe) {
+	ps := make([]string, len(paths))
+	for i, path := range paths {
+		ps[i] = ofHome(path, dir)
+	}
+	cs := make([][]Exe, len(chains))
+	for i, chain := range chains {
+		cs[i] = chainOfHome(chain, dir)
+	}
+	return ps, cs
+}
+
+// namesHome reports whether paths or chains name a home.
+func namesHome(paths []string, chains [][]Exe) bool {
+	return slices.ContainsFunc(paths, inHome) || slices.ContainsFunc(chains, chainInHome)
+}
+
+// namesHomes reports whether anything in the policy is in "~/".
+func (p *Policy) namesHomes() bool {
+	for _, r := range p.Rules {
+		if namesHome(r.Paths, r.Allow) {
+			return true
+		}
+	}
+	for _, prog := range p.Programs {
+		if namesHome(prog.Paths, prog.Allow) {
+			return true
+		}
+	}
+	if slices.ContainsFunc(p.Exempt, chainInHome) || slices.ContainsFunc(p.Reset, func(e Exe) bool { return inHome(e.Path) }) {
+		return true
+	}
+	return p.Desktop != nil && slices.ContainsFunc(p.Desktop.Allow, chainInHome)
+}
+
+// expand makes what names "~/" a rule, program or lineage of each home. A
+// rule's paths and lineages are of one home at a time, so what one user's
+// program may do is to that user's files.
+func (p *Policy) expand(homes []Home) {
+	var rules []Rule
+	for _, r := range p.Rules {
+		if !namesHome(r.Paths, r.Allow) {
+			rules = append(rules, r)
+			continue
+		}
+		if len(homes) == 0 {
+			p.notes = append(p.notes, fmt.Sprintf("rule %q is of the homes of users, and there are none: it guards nothing", r.Name))
+		}
+		for _, h := range homes {
+			c := r
+			c.Paths, c.Allow = inHomes(r.Paths, r.Allow, h.Dir)
+			rules = append(rules, c)
+		}
+	}
+	p.Rules = rules
+	var programs []Program
+	for _, prog := range p.Programs {
+		if !namesHome(prog.Paths, prog.Allow) {
+			programs = append(programs, prog)
+			continue
+		}
+		if len(homes) == 0 {
+			p.notes = append(p.notes, fmt.Sprintf("program %q is in the homes of users, and there are none", prog.Name))
+		}
+		for _, h := range homes {
+			c := prog
+			c.Paths, c.Allow = inHomes(prog.Paths, prog.Allow, h.Dir)
+			programs = append(programs, c)
+		}
+	}
+	p.Programs = programs
+	p.Exempt = chainsOfHomes(p.Exempt, homes)
+	var resets []Exe
+	for _, exe := range p.Reset {
+		if !inHome(exe.Path) {
+			resets = append(resets, exe)
+			continue
+		}
+		for _, h := range homes {
+			resets = append(resets, Exe{Path: ofHome(exe.Path, h.Dir), Args: exe.Args})
+		}
+	}
+	p.Reset = resets
+	if p.Desktop != nil {
+		p.Desktop.Allow = chainsOfHomes(p.Desktop.Allow, homes)
+	}
 }
 
 // SandboxSuffix is what the path of a compositor's socket is followed by in
@@ -185,6 +381,67 @@ type Rule struct {
 	Allow [][]Exe `json:"allow"`
 }
 
+// Program is an executable that is not root's, and the files that it is made
+// of, guarded as root's are by their owner: nothing writes them but the
+// program itself, which is how it updates, and the lineages that may install
+// it. A program is then trusted as an executable of root's is. It is in a
+// lineage as an identity that an update passes on, it may be a reset point,
+// and it is no longer what its lineage says once it maps code that is not its
+// own or root's, or has a debugger.
+//
+// A file that is moved or linked into a program has to have been made by the
+// program, or by a lineage it allows, and written by nothing else since: an
+// update that is written beside the program and moved onto it is not then
+// what another program wrote into it in the meantime.
+type Program struct {
+	// Name is how the program is reported, as a rule's is: no rule or
+	// other program has it.
+	Name string `json:"name"`
+	// Paths are the program's files and directories. An executable in one
+	// is the program, and a directory holds everything in it, to a depth of
+	// twelve levels. A symbolic link holds where it leads as well.
+	Paths []string `json:"paths"`
+	// Allow lists the lineages that may install the program, besides the
+	// program itself: write, make and replace its files.
+	Allow [][]Exe `json:"allow"`
+}
+
+// RuleName returns the name of the rule, or program, that the kernel side
+// knows by index i: the rules come first, and then the programs.
+func (p *Policy) RuleName(i uint32) (string, bool) {
+	if int(i) < len(p.Rules) {
+		return p.Rules[i].Name, true
+	}
+	if j := int(i) - len(p.Rules); j < len(p.Programs) {
+		return p.Programs[j].Name, true
+	}
+	return "", false
+}
+
+// InProgram reports whether path is part of a program of the policy: one of
+// its paths, or in one, as they resolve now.
+func (p *Policy) InProgram(path string) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	for _, prog := range p.Programs {
+		for _, root := range prog.Paths {
+			root = filepath.Clean(root)
+			candidates := []string{root}
+			if real, err := filepath.EvalSymlinks(root); err == nil && real != root {
+				candidates = append(candidates, real)
+			}
+			for _, c := range candidates {
+				if resolved == c || strings.HasPrefix(resolved, c+"/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Load reads the policy file at path.
 func Load(path string) (*Policy, error) {
 	data, err := os.ReadFile(path)
@@ -200,11 +457,18 @@ func Load(path string) (*Policy, error) {
 	if err := p.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if p.namesHomes() {
+		homes, err := Homes()
+		if err != nil {
+			return nil, fmt.Errorf("the homes that ~/ stands for: %w", err)
+		}
+		p.expand(homes)
+	}
 	return &p, nil
 }
 
 func (p *Policy) validate() error {
-	if len(p.Rules) == 0 {
+	if len(p.Rules) == 0 && len(p.Programs) == 0 {
 		return errors.New("no rules")
 	}
 	member := make(map[string]string)
@@ -257,6 +521,10 @@ func (p *Policy) validate() error {
 		if err := p.validateChain(env.Of); err != nil {
 			return fmt.Errorf("environment: of: %w", err)
 		}
+		// It is one process, and a home is of each user.
+		if chainInHome(env.Of) {
+			return errors.New("environment: of: a lineage in ~/ is one of each user, and this is one process")
+		}
 		if env.Descriptors != "" && env.Descriptors != "any" {
 			return fmt.Errorf("environment: descriptors is %q, and can only be \"any\"", env.Descriptors)
 		}
@@ -279,8 +547,8 @@ func (p *Policy) validate() error {
 			return fmt.Errorf("rule %q has no paths", r.Name)
 		}
 		for _, path := range r.Paths {
-			if !filepath.IsAbs(path) {
-				return fmt.Errorf("rule %q: path %q is not absolute", r.Name, path)
+			if !isPath(path) {
+				return fmt.Errorf("rule %q: path %q is not absolute, or in ~/", r.Name, path)
 			}
 			for _, part := range strings.Split(filepath.Clean(path), "/") {
 				if len(part) > MaxName {
@@ -294,6 +562,33 @@ func (p *Policy) validate() error {
 		for _, chain := range r.Allow {
 			if err := p.validateChain(chain); err != nil {
 				return fmt.Errorf("rule %q: %w", r.Name, err)
+			}
+		}
+	}
+	for i, prog := range p.Programs {
+		if prog.Name == "" {
+			return fmt.Errorf("program %d has no name", i+1)
+		}
+		if names[prog.Name] {
+			return fmt.Errorf("two rules or programs are named %q", prog.Name)
+		}
+		names[prog.Name] = true
+		if len(prog.Paths) == 0 {
+			return fmt.Errorf("program %q has no paths", prog.Name)
+		}
+		for _, path := range prog.Paths {
+			if !isPath(path) {
+				return fmt.Errorf("program %q: path %q is not absolute, or in ~/", prog.Name, path)
+			}
+			for _, part := range strings.Split(filepath.Clean(path), "/") {
+				if len(part) > MaxName {
+					return fmt.Errorf("program %q: path %q: %q is longer than the %d bytes that a guarded name can be", prog.Name, path, part, MaxName)
+				}
+			}
+		}
+		for _, chain := range prog.Allow {
+			if err := p.validateChain(chain); err != nil {
+				return fmt.Errorf("program %q: %w", prog.Name, err)
 			}
 		}
 	}
@@ -336,8 +631,8 @@ func (p *Policy) validateChain(chain []Exe) error {
 					return fmt.Errorf("%s is in group %q: write the group's name, %q", exe.Path, group, group)
 				}
 			}
-			if !filepath.IsAbs(exe.Path) && (exe.Path == "" || strings.Contains(exe.Path, "/")) {
-				return fmt.Errorf("executable %q is neither an absolute path, a group, nor a bare name", exe.Path)
+			if !isPath(exe.Path) && (exe.Path == "" || strings.Contains(exe.Path, "/")) {
+				return fmt.Errorf("executable %q is neither an absolute path, one in ~/, a group, nor a bare name", exe.Path)
 			}
 		}
 		n, counted := p.Args[exe.Path]
@@ -487,6 +782,7 @@ func lookMember(m string) (found, resolved string, err error) {
 // guarded, and a lineage with a missing executable matches nothing.
 func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGroup) *Compiled {
 	c := &Compiled{
+		Warnings:       slices.Clone(p.notes),
 		Protected:      make(map[lineage.ID]Target),
 		Entries:        make(map[Entry]Target),
 		Allowed:        make(map[Allowed]struct{}),
@@ -543,7 +839,8 @@ func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGrou
 		if err == nil {
 			if _, known := c.Names[r.id]; !known {
 				c.Names[r.id] = resolved
-				if err := lineage.Untrusted(resolved); err != nil {
+				// A program of the policy is guarded as root's are.
+				if err := lineage.Untrusted(resolved); err != nil && !p.InProgram(resolved) {
 					warn("%s trusts %s, which a user other than root can change: %v", where, path, err)
 				}
 			}
@@ -698,6 +995,35 @@ func (p *Policy) Compile(seed, key uint64, identify Identify, group IdentifyGrou
 		for _, chain := range r.Allow {
 			if h, ok := hash(where, chain); ok {
 				c.Allowed[Allowed{Rule: uint32(i), Hash: h}] = struct{}{}
+			}
+		}
+	}
+	// Programs are guarded as rules are, after them, and may write
+	// themselves.
+	for j, prog := range p.Programs {
+		i := uint32(len(p.Rules) + j)
+		where := fmt.Sprintf("program %q", prog.Name)
+		mask := uint32(Write | Self)
+		for _, path := range prog.Paths {
+			path = filepath.Clean(path)
+			c.entries(path, i, mask, func(format string, args ...any) {
+				warn(where+": "+format, args...)
+			})
+			id, err := lineage.Stat(path)
+			if err != nil {
+				continue
+			}
+			if prev, ok := c.Protected[id]; ok && prev.Rule != i {
+				name, _ := p.RuleName(prev.Rule)
+				warn("%s: %s is already guarded by %q, which wins", where, path, name)
+				continue
+			}
+			c.Protected[id] = Target{Rule: i, Mask: mask}
+			c.Names[id] = path
+		}
+		for _, chain := range prog.Allow {
+			if h, ok := hash(where, chain); ok {
+				c.Allowed[Allowed{Rule: i, Hash: h}] = struct{}{}
 			}
 		}
 	}

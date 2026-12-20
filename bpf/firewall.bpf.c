@@ -23,6 +23,9 @@ char LICENSE[] SEC("license") = "GPL";
 #define WANT_READ 1  // same bits as FMODE_READ
 #define WANT_WRITE 2 // same bits as FMODE_WRITE
 #define WANT_PIN 4   // the name itself is made, removed, moved or replaced
+// In a rule's mask: what the rule guards is a program, which may write it
+// itself, as an update does.
+#define WANT_SELF 8
 #define NAME_LEN 64  // a name that is guarded is shorter than this, by two
 
 #define EPERM 1
@@ -78,6 +81,7 @@ struct linux_binprm {
 } CORE;
 
 struct mm_struct {
+	struct file *exe_file;
 	unsigned long arg_start;
 	unsigned long arg_end;
 	unsigned long env_start;
@@ -150,6 +154,7 @@ struct bpf_sock_addr_kern {
 } CORE;
 
 struct task_struct {
+	struct task_struct *parent; // its debugger, if it has one
 	struct mm_struct *mm;
 	int pid;
 	int tgid;
@@ -231,12 +236,15 @@ struct env_event {
 	__u64 reference; // what it was compared to
 };
 
-// foreign_event reports that a process that runs an executable of root's has
-// mapped a file that is not root's as code.
+// foreign_event reports that a process that runs an executable of root's, or
+// of a program that the policy guards, has mapped a file that is not one of
+// those as code, or has been given a debugger.
 struct foreign_event {
 	__u32 type;
 	__u32 pid;
 	struct exe_id file;
+	__u32 by; // the debugger's process, or zero for a mapped file
+	__u32 pad;
 };
 
 enum debug_op {
@@ -277,6 +285,10 @@ enum access_op {
 enum access_flag {
 	ACCESS_UNTRACKED = 1, // the task has no lineage
 	ACCESS_DENIED = 2,    // the access was refused, not only reported
+	// A file put in place in a program that the policy guards, which was
+	// not made there by the program or a lineage the rule allows, or was
+	// written by another since.
+	ACCESS_MADE = 4,
 };
 
 // exec_event tells the daemon the name of an executable it has not seen,
@@ -519,6 +531,25 @@ struct {
 	__type(key, struct exe_id);
 	__type(value, __u32);
 } counted SEC(".maps");
+
+// Who made a file: the hash of the lineage of the process that made it, and
+// the executable that process ran, or nothing for one that had mapped foreign
+// code. A write by any process with another lineage takes it away. It is what
+// says that a file put in place in a program that the policy guards, as an
+// update does, has been written by nothing but what may write the program.
+// Every file that is made is noted, over what was noted of an inode that had
+// the number before, so the oldest notes are let go.
+struct made {
+	__u64 hash;
+	struct exe_id exe;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct exe_id);
+	__type(value, struct made);
+} made SEC(".maps");
 
 // Links that the daemon has been told the name and arguments of.
 struct {
@@ -808,11 +839,163 @@ static __always_inline bool in_execve(struct task_struct *task)
 	return v;
 }
 
+#define NO_PROGRAM 0xffffffffU
+
+// program_of returns the rule of the program that the policy guards which d
+// is a part of: a file or directory that the rule names, or one in it. It is
+// NO_PROGRAM if d is not part of one.
+static __noinline __u32 program_of(struct dentry *d)
+{
+	struct dentry *parent;
+	struct name_key nk;
+	struct exe_id id;
+	struct rule *r;
+	int i;
+
+	if (!d)
+		return NO_PROGRAM;
+	for (i = 0; i < MAX_WALK; i++) {
+		if (ident(d->d_inode, &id)) {
+			r = bpf_map_lookup_elem(&protected, &id);
+			if (r && (r->mask & WANT_SELF))
+				return r->id;
+		}
+		parent = d->d_parent;
+		if (!parent || parent == d)
+			break;
+		if (ident(parent->d_inode, &nk.dir)) {
+			__builtin_memset(nk.name, 0, sizeof(nk.name));
+			bpf_probe_read_kernel_str(nk.name, sizeof(nk.name), d->d_name.name);
+			r = bpf_map_lookup_elem(&names, &nk);
+			if (r && (r->mask & WANT_SELF))
+				return r->id;
+		}
+		d = parent;
+	}
+	return NO_PROGRAM;
+}
+
+// exe_file returns the executable that task runs.
+static __always_inline struct file *exe_file(struct task_struct *task)
+{
+	struct mm_struct *mm = task->mm;
+
+	return mm ? mm->exe_file : 0;
+}
+
+// is_self reports whether the current process is the program of rule: it
+// runs an executable that is part of it, has mapped no code that is not, and
+// has no debugger, which could make it do anything.
+static __always_inline bool is_self(__u32 rule)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u32 tgid = task->tgid;
+	struct file *exe;
+
+	if (rule == NO_PROGRAM || task->ptrace || bpf_map_lookup_elem(&foreign, &tgid))
+		return false;
+	exe = exe_file(task);
+	return exe && program_of(exe->f_path.dentry) == rule;
+}
+
+// writer returns the hash of the lineage of the current process, with what
+// it has mapped that is foreign, and sets foreign if there is that. It is
+// zero for a process with no lineage.
+static __always_inline __u64 writer(bool *foreign_code)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u32 tgid = task->tgid;
+	struct lineage *l;
+	struct link *f;
+
+	*foreign_code = false;
+	l = bpf_task_storage_get(&lineages, task, 0, 0);
+	if (!l)
+		return 0;
+	f = bpf_map_lookup_elem(&foreign, &tgid);
+	if (f) {
+		*foreign_code = true;
+		return mix(l->hash, f);
+	}
+	return l->hash;
+}
+
+// note_made notes who made inode, which has just been made.
+static __always_inline void note_made(struct inode *inode)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct made m = {};
+	struct exe_id id;
+	struct file *exe;
+	bool foreign_code;
+
+	if (!ident(inode, &id))
+		return;
+	m.hash = writer(&foreign_code);
+	if (!m.hash) {
+		bpf_map_delete_elem(&made, &id);
+		return;
+	}
+	exe = exe_file(task);
+	if (!foreign_code && !task->ptrace && exe)
+		ident(exe->f_inode, &m.exe);
+	bpf_map_update_elem(&made, &id, &m, BPF_ANY);
+}
+
+// written is called when the current process writes inode, or changes it: if
+// another made it, it is no longer only theirs.
+static __always_inline void written(struct inode *inode)
+{
+	struct exe_id id;
+	struct made *m;
+	bool foreign_code;
+
+	if (!ident(inode, &id))
+		return;
+	m = bpf_map_lookup_elem(&made, &id);
+	if (m && m->hash != writer(&foreign_code))
+		bpf_map_delete_elem(&made, &id);
+}
+
+// debugged is called when tracer becomes the debugger of target, or may read
+// and write its memory. A program of root's, or one the policy guards, is
+// then no longer what its lineage says, as it is when it maps foreign code:
+// the debugger's executable is a link of its lineage, and of what it starts.
+static __always_inline void debugged(struct task_struct *target, struct task_struct *tracer)
+{
+	struct foreign_event *e;
+	struct link link = {};
+	struct lineage *l;
+	struct file *exe;
+	__u32 tgid;
+
+	if (!target || !tracer || target->tgid == tracer->tgid)
+		return;
+	l = bpf_task_storage_get(&lineages, target, 0, 0);
+	if (!l || !l->depth || l->chain[(l->depth - 1) & (MAX_CHAIN - 1)].exe.dev != IDENTITY_DEV)
+		return;
+	exe = exe_file(tracer);
+	if (!exe || !ident(exe->f_inode, &link.exe))
+		return;
+	tgid = target->tgid;
+	if (bpf_map_update_elem(&foreign, &tgid, &link, BPF_NOEXIST))
+		return;
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e)
+		return;
+	e->type = EVENT_FOREIGN;
+	e->pid = tgid;
+	e->file = link.exe;
+	e->by = tracer->tgid;
+	e->pad = 0;
+	bpf_ringbuf_submit(e, 0);
+}
+
 // mapped is called when the current process maps file as code. A program of
 // root's that maps a file that is not root's is no longer that program: a
 // library that was put in its way, or a program that the loader was asked to
 // run. The mappings of an exec itself are of the next program, which gets its
-// own link.
+// own link. A program that the policy guards may map its own files too.
 static __always_inline void mapped(struct file *file)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
@@ -820,7 +1003,8 @@ static __always_inline void mapped(struct file *file)
 	struct link link = {};
 	struct inode *inode;
 	struct lineage *l;
-	__u32 tgid;
+	struct file *exe;
+	__u32 tgid, program;
 
 	if (!file)
 		return;
@@ -832,6 +1016,12 @@ static __always_inline void mapped(struct file *file)
 	l = bpf_task_storage_get(&lineages, task, 0, 0);
 	if (!l || !l->depth || l->chain[(l->depth - 1) & (MAX_CHAIN - 1)].exe.dev != IDENTITY_DEV)
 		return;
+	program = program_of(file->f_path.dentry);
+	if (program != NO_PROGRAM) {
+		exe = exe_file(task);
+		if (exe && program_of(exe->f_path.dentry) == program)
+			return;
+	}
 	tgid = task->tgid;
 	if (bpf_map_update_elem(&foreign, &tgid, &link, BPF_NOEXIST))
 		return;
@@ -841,6 +1031,8 @@ static __always_inline void mapped(struct file *file)
 	e->type = EVENT_FOREIGN;
 	e->pid = tgid;
 	e->file = link.exe;
+	e->by = 0;
+	e->pad = 0;
 	bpf_ringbuf_submit(e, 0);
 }
 
@@ -973,20 +1165,21 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 	if (!f || !ident(f->f_inode, &file))
 		return 0;
 	link.exe = file;
-	if (f->f_inode->i_uid.val == 0) {
-		identity = bpf_map_lookup_elem(&identities, &file);
-		if (!identity) {
-			// Its first run. If another CPU is at the same point, one
-			// of the two numbers is kept and both use it.
-			__u64 fresh = ((__u64)bpf_get_prandom_u32() << 32) | bpf_get_prandom_u32();
+	// An executable of root's, or of a program that the policy guards, is
+	// an identity, which an update passes on. One that has an identity
+	// already has been given one by an update, or by the daemon.
+	identity = bpf_map_lookup_elem(&identities, &file);
+	if (!identity && (f->f_inode->i_uid.val == 0 || program_of(f->f_path.dentry) != NO_PROGRAM)) {
+		// Its first run. If another CPU is at the same point, one of the
+		// two numbers is kept and both use it.
+		__u64 fresh = ((__u64)bpf_get_prandom_u32() << 32) | bpf_get_prandom_u32();
 
-			bpf_map_update_elem(&identities, &file, &fresh, BPF_NOEXIST);
-			identity = bpf_map_lookup_elem(&identities, &file);
-		}
-		if (identity) {
-			link.exe.ino = *identity;
-			link.exe.dev = IDENTITY_DEV;
-		}
+		bpf_map_update_elem(&identities, &file, &fresh, BPF_NOEXIST);
+		identity = bpf_map_lookup_elem(&identities, &file);
+	}
+	if (identity) {
+		link.exe.ino = *identity;
+		link.exe.dev = IDENTITY_DEV;
 	}
 
 	// The arguments are read here, as the kernel has just written them.
@@ -1082,6 +1275,10 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 				report_env(ENV_REFERENCE, &link, env, env, 0);
 			}
 		}
+		// A program that is started under a debugger has had one from
+		// its first instruction.
+		if (task->ptrace)
+			debugged(task, task->parent);
 	}
 
 	if (bpf_map_update_elem(&seen, &link, &one, BPF_NOEXIST))
@@ -1109,20 +1306,60 @@ int BPF_PROG(on_exec, struct task_struct *task, int old_pid, struct linux_binprm
 	return 0;
 }
 
+// refuse reports an access to first that the policy does not allow, and
+// returns whether it is refused, which it is when enforcing. l and f are the
+// lineage of the current task and what it mapped that is foreign, if it has
+// them.
+static __always_inline bool refuse(struct dentry *first, __u32 rule, __u32 want, __u32 op, __u32 flags,
+				   struct lineage *l, struct link *f)
+{
+	struct access_event *e;
+	__u64 pid_tgid;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e)
+		return enforcing;
+	pid_tgid = bpf_get_current_pid_tgid();
+	e->type = EVENT_ACCESS;
+	e->op = op;
+	e->pid = pid_tgid >> 32;
+	e->tid = (__u32)pid_tgid;
+	e->uid = (__u32)bpf_get_current_uid_gid();
+	e->rule = rule;
+	e->want = want & (WANT_READ | WANT_WRITE);
+	e->flags = flags | (enforcing ? ACCESS_DENIED : 0);
+	if (!ident(first->d_inode, &e->target))
+		__builtin_memset(&e->target, 0, sizeof(e->target));
+	bpf_get_current_comm(e->comm, sizeof(e->comm));
+	e->name[0] = 0;
+	bpf_probe_read_kernel_str(e->name, sizeof(e->name), first->d_name.name);
+	if (l) {
+		__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
+		if (f) {
+			struct link link = *f;
+
+			append(&e->lineage, &link);
+		}
+	} else {
+		__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
+		e->flags |= ACCESS_UNTRACKED;
+	}
+	bpf_ringbuf_submit(e, 0);
+	return enforcing;
+}
+
 // check reports whether an access to d must be refused. want is the WANT_*
 // bits of the access. d may be a dentry with no inode (a file to be created).
 static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 {
 	struct dentry *first = d, *parent;
-	struct access_event *e;
 	struct allow_key key;
 	struct rule *r = 0;
 	struct link *f = 0;
 	struct lineage *l;
 	struct name_key nk;
 	struct exe_id id;
-	__u64 pid_tgid;
-	__u32 rule, tgid;
+	__u32 rule, tgid, mask;
 	bool pinned = false;
 	int i;
 
@@ -1160,6 +1397,7 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 	if (!r)
 		return false;
 	rule = pinned ? RULE_PATH : r->id;
+	mask = r->mask;
 
 	l = bpf_task_storage_get(&lineages, bpf_get_current_task_btf(), 0, 0);
 	if (l) {
@@ -1173,37 +1411,58 @@ static __always_inline bool check(struct dentry *d, __u32 want, __u32 op)
 		if (bpf_map_lookup_elem(&allowed, &key))
 			return false;
 	}
+	// A program that the policy guards may write itself: that is how it
+	// updates. Not the directories that lead to it, which nothing moves.
+	if (!pinned && (mask & WANT_SELF) && is_self(rule))
+		return false;
+	return refuse(first, rule, want, op, 0, l, f);
+}
 
-	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-	if (!e)
-		return enforcing;
-	pid_tgid = bpf_get_current_pid_tgid();
-	e->type = EVENT_ACCESS;
-	e->op = op;
-	e->pid = pid_tgid >> 32;
-	e->tid = (__u32)pid_tgid;
-	e->uid = (__u32)bpf_get_current_uid_gid();
-	e->rule = rule;
-	e->want = want & (WANT_READ | WANT_WRITE);
-	e->flags = enforcing ? ACCESS_DENIED : 0;
-	if (!ident(first->d_inode, &e->target))
-		__builtin_memset(&e->target, 0, sizeof(e->target));
-	bpf_get_current_comm(e->comm, sizeof(e->comm));
-	e->name[0] = 0;
-	bpf_probe_read_kernel_str(e->name, sizeof(e->name), first->d_name.name);
-	if (l) {
-		__builtin_memcpy(&e->lineage, l, sizeof(e->lineage));
-		if (f) {
-			struct link link = *f;
+// put_in_place reports whether moving or linking the file at from to the
+// name at to must be refused, though the lineage may write there: a file that
+// becomes part of a program the policy guards has to have been made by that
+// program, or by a lineage that its rule allows, and written by nothing else
+// since. Otherwise what is put in place could be what another program wrote
+// into the file between its being made and being moved, as an update does.
+static __always_inline bool put_in_place(struct dentry *from, struct dentry *to, __u32 op)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u32 rule, tgid;
+	struct allow_key key;
+	struct exe_id src, me;
+	struct link *f;
+	struct lineage *l;
+	struct file *exe;
+	struct made *m;
 
-			append(&e->lineage, &link);
+	if (!from || !to)
+		return false;
+	rule = program_of(to);
+	if (rule == NO_PROGRAM)
+		return false;
+	l = bpf_task_storage_get(&lineages, task, 0, 0);
+	if (l && l->exempt)
+		return false;
+	// From within the program: only what may write the program wrote it.
+	if (program_of(from) == rule)
+		return false;
+	if (ident(from->d_inode, &src)) {
+		m = bpf_map_lookup_elem(&made, &src);
+		if (m) {
+			key.hash = m->hash;
+			key.rule = rule;
+			key.pad = 0;
+			if (bpf_map_lookup_elem(&allowed, &key))
+				return false;
+			exe = exe_file(task);
+			if (m->exe.dev && exe && ident(exe->f_inode, &me) &&
+			    me.ino == m->exe.ino && me.dev == m->exe.dev && is_self(rule))
+				return false;
 		}
-	} else {
-		__builtin_memset(&e->lineage, 0, sizeof(e->lineage));
-		e->flags |= ACCESS_UNTRACKED;
 	}
-	bpf_ringbuf_submit(e, 0);
-	return enforcing;
+	tgid = task->tgid;
+	f = bpf_map_lookup_elem(&foreign, &tgid);
+	return refuse(from, rule, WANT_WRITE, op, ACCESS_MADE, l, f);
 }
 
 // handover is called when the file at from is about to be renamed onto the
@@ -1249,13 +1508,19 @@ static __always_inline void handover(struct dentry *from, struct dentry *onto)
 SEC("lsm/file_open")
 int BPF_PROG(lsm_file_open, struct file *file)
 {
-	return check(file->f_path.dentry, file->f_mode & (WANT_READ | WANT_WRITE), OP_OPEN) ? -EPERM : 0;
+	if (check(file->f_path.dentry, file->f_mode & (WANT_READ | WANT_WRITE), OP_OPEN))
+		return -EPERM;
+	if (file->f_mode & WANT_WRITE)
+		written(file->f_inode);
+	return 0;
 }
 
 SEC("fentry/security_file_open")
 int BPF_PROG(audit_file_open, struct file *file)
 {
 	check(file->f_path.dentry, file->f_mode & (WANT_READ | WANT_WRITE), OP_OPEN);
+	if (file->f_mode & WANT_WRITE)
+		written(file->f_inode);
 	return 0;
 }
 
@@ -1280,6 +1545,8 @@ int BPF_PROG(lsm_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
 		return -EPERM;
 	if (check(new_dentry, WANT_WRITE | WANT_PIN, OP_RENAME))
 		return -EPERM;
+	if (put_in_place(old_dentry, new_dentry, OP_RENAME))
+		return -EPERM;
 	// For an exchange of two files the kernel calls this twice, which
 	// leaves both without what was said of them until the daemon next
 	// reads the policy.
@@ -1293,6 +1560,7 @@ int BPF_PROG(audit_inode_rename, struct inode *old_dir, struct dentry *old_dentr
 {
 	check(old_dentry, WANT_WRITE | WANT_PIN, OP_RENAME);
 	check(new_dentry, WANT_WRITE | WANT_PIN, OP_RENAME);
+	put_in_place(old_dentry, new_dentry, OP_RENAME);
 	handover(old_dentry, new_dentry);
 	return 0;
 }
@@ -1337,7 +1605,9 @@ int BPF_PROG(lsm_inode_link, struct dentry *old_dentry, struct inode *dir, struc
 {
 	if (check(old_dentry, WANT_READ | WANT_WRITE, OP_LINK))
 		return -EPERM;
-	return check(new_dentry, WANT_WRITE | WANT_PIN, OP_LINK) ? -EPERM : 0;
+	if (check(new_dentry, WANT_WRITE | WANT_PIN, OP_LINK))
+		return -EPERM;
+	return put_in_place(old_dentry, new_dentry, OP_LINK) ? -EPERM : 0;
 }
 
 SEC("fentry/security_inode_link")
@@ -1345,6 +1615,7 @@ int BPF_PROG(audit_inode_link, struct dentry *old_dentry, struct inode *dir, str
 {
 	check(old_dentry, WANT_READ | WANT_WRITE, OP_LINK);
 	check(new_dentry, WANT_WRITE | WANT_PIN, OP_LINK);
+	put_in_place(old_dentry, new_dentry, OP_LINK);
 	return 0;
 }
 
@@ -1352,13 +1623,27 @@ int BPF_PROG(audit_inode_link, struct dentry *old_dentry, struct inode *dir, str
 SEC("lsm/inode_setattr")
 int BPF_PROG(lsm_inode_setattr, void *idmap, struct dentry *dentry)
 {
-	return check(dentry, WANT_WRITE, OP_CHANGE) ? -EPERM : 0;
+	if (check(dentry, WANT_WRITE, OP_CHANGE))
+		return -EPERM;
+	written(dentry->d_inode);
+	return 0;
 }
 
 SEC("fentry/security_inode_setattr")
 int BPF_PROG(audit_inode_setattr, void *idmap, struct dentry *dentry)
 {
 	check(dentry, WANT_WRITE, OP_CHANGE);
+	written(dentry->d_inode);
+	return 0;
+}
+
+// A file, directory or symbolic link that has just been made, by the current
+// process: who made it is noted. It only takes note, so one program serves
+// whether or not the kernel calls BPF security modules.
+SEC("fentry/security_inode_init_security")
+int BPF_PROG(on_made, struct inode *inode)
+{
+	note_made(inode);
 	return 0;
 }
 
@@ -1430,32 +1715,52 @@ static __always_inline bool debug(struct task_struct *tracer, struct task_struct
 	return enforcing;
 }
 
+// A debugger that is let in is noted: the program is not what its lineage
+// says from then on. The security module is called after the kernel's own
+// checks and the other modules', so it is one that the kernel lets in.
 SEC("lsm/ptrace_access_check")
 int BPF_PROG(lsm_ptrace_access_check, struct task_struct *child, unsigned int mode)
 {
+	struct task_struct *tracer = bpf_get_current_task_btf();
+
 	if (!(mode & PTRACE_MODE_ATTACH))
 		return 0;
-	return debug(bpf_get_current_task_btf(), child, DEBUG_ATTACH) ? -EPERM : 0;
+	if (debug(tracer, child, DEBUG_ATTACH))
+		return -EPERM;
+	debugged(child, tracer);
+	return 0;
 }
 
 SEC("fentry/security_ptrace_access_check")
 int BPF_PROG(audit_ptrace_access_check, struct task_struct *child, unsigned int mode)
 {
-	if (mode & PTRACE_MODE_ATTACH)
-		debug(bpf_get_current_task_btf(), child, DEBUG_ATTACH);
+	struct task_struct *tracer = bpf_get_current_task_btf();
+
+	if (mode & PTRACE_MODE_ATTACH) {
+		debug(tracer, child, DEBUG_ATTACH);
+		debugged(child, tracer);
+	}
 	return 0;
 }
 
 SEC("lsm/ptrace_traceme")
 int BPF_PROG(lsm_ptrace_traceme, struct task_struct *parent)
 {
-	return debug(parent, bpf_get_current_task_btf(), DEBUG_TRACEME) ? -EPERM : 0;
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	if (debug(parent, task, DEBUG_TRACEME))
+		return -EPERM;
+	debugged(task, parent);
+	return 0;
 }
 
 SEC("fentry/security_ptrace_traceme")
 int BPF_PROG(audit_ptrace_traceme, struct task_struct *parent)
 {
-	debug(parent, bpf_get_current_task_btf(), DEBUG_TRACEME);
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	debug(parent, task, DEBUG_TRACEME);
+	debugged(task, parent);
 	return 0;
 }
 

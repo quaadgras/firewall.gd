@@ -41,7 +41,7 @@
   "rules": [
     {
       "name": "ssh-keys",
-      "paths": ["/home/USER/.ssh"],
+      "paths": ["~/.ssh"],
       "guard": ["read", "write"],
       "allow": [
         [["TERMINAL"], ["SHELL"], "ssh"],
@@ -52,20 +52,20 @@
     {
       "name": "shell-startup",
       "paths": [
-        "/home/USER/.profile",
-        "/home/USER/.bashrc",
-        "/home/USER/.bash_profile",
-        "/home/USER/.bash_login",
-        "/home/USER/.bash_logout",
-        "/home/USER/.inputrc",
-        "/home/USER/.bash_aliases",
-        "/home/USER/.pam_environment",
-        "/home/USER/.xprofile",
-        "/home/USER/.config/environment.d",
-        "/home/USER/.config/cosmic/com.system76.CosmicTerm",
-        "/home/USER/.config/autostart",
-        "/home/USER/.config/fish",
-        "/home/USER/.config/micro"
+        "~/.profile",
+        "~/.bashrc",
+        "~/.bash_profile",
+        "~/.bash_login",
+        "~/.bash_logout",
+        "~/.inputrc",
+        "~/.bash_aliases",
+        "~/.pam_environment",
+        "~/.xprofile",
+        "~/.config/environment.d",
+        "~/.config/cosmic/com.system76.CosmicTerm",
+        "~/.config/autostart",
+        "~/.config/fish",
+        "~/.config/micro"
       ],
       "guard": ["write"],
       "allow": [[["TERMINAL"], ["SHELL"], "EDITOR"]]

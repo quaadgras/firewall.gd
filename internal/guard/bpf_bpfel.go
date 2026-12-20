@@ -99,6 +99,8 @@ type bpfForeignEvent struct {
 	Type uint32
 	Pid  uint32
 	File bpfExeId
+	By   uint32
+	Pad  uint32
 }
 
 type bpfGlobWork struct {
@@ -126,6 +128,12 @@ type bpfLink struct {
 	_    structs.HostLayout
 	Exe  bpfExeId
 	Args uint64
+}
+
+type bpfMade struct {
+	_    structs.HostLayout
+	Hash uint64
+	Exe  bpfExeId
 }
 
 type bpfNameKey struct {
@@ -169,6 +177,7 @@ const (
 	bpfMapGlobWorks               = "glob_works"
 	bpfMapIdentities              = "identities"
 	bpfMapLineages                = "lineages"
+	bpfMapMade                    = "made"
 	bpfMapNames                   = "names"
 	bpfMapProtected               = "protected"
 	bpfMapReference               = "reference"
@@ -208,6 +217,7 @@ const (
 	bpfProgOnExit                 = "on_exit"
 	bpfProgOnFork                 = "on_fork"
 	bpfProgOnListen               = "on_listen"
+	bpfProgOnMade                 = "on_made"
 	bpfProgOnMmap                 = "on_mmap"
 	bpfProgOnMprotect             = "on_mprotect"
 	bpfProgOnUnixConnect          = "on_unix_connect"
@@ -299,6 +309,7 @@ type bpfProgramSpecs struct {
 	OnExit                 *ebpf.ProgramSpec `ebpf:"on_exit"`
 	OnFork                 *ebpf.ProgramSpec `ebpf:"on_fork"`
 	OnListen               *ebpf.ProgramSpec `ebpf:"on_listen"`
+	OnMade                 *ebpf.ProgramSpec `ebpf:"on_made"`
 	OnMmap                 *ebpf.ProgramSpec `ebpf:"on_mmap"`
 	OnMprotect             *ebpf.ProgramSpec `ebpf:"on_mprotect"`
 	OnUnixConnect          *ebpf.ProgramSpec `ebpf:"on_unix_connect"`
@@ -323,6 +334,7 @@ type bpfMapSpecs struct {
 	GlobWorks       *ebpf.MapSpec `ebpf:"glob_works"`
 	Identities      *ebpf.MapSpec `ebpf:"identities"`
 	Lineages        *ebpf.MapSpec `ebpf:"lineages"`
+	Made            *ebpf.MapSpec `ebpf:"made"`
 	Names           *ebpf.MapSpec `ebpf:"names"`
 	Protected       *ebpf.MapSpec `ebpf:"protected"`
 	Reference       *ebpf.MapSpec `ebpf:"reference"`
@@ -383,6 +395,7 @@ type bpfMaps struct {
 	GlobWorks       *ebpf.Map `ebpf:"glob_works"`
 	Identities      *ebpf.Map `ebpf:"identities"`
 	Lineages        *ebpf.Map `ebpf:"lineages"`
+	Made            *ebpf.Map `ebpf:"made"`
 	Names           *ebpf.Map `ebpf:"names"`
 	Protected       *ebpf.Map `ebpf:"protected"`
 	Reference       *ebpf.Map `ebpf:"reference"`
@@ -408,6 +421,7 @@ func (m *bpfMaps) Close() error {
 		m.GlobWorks,
 		m.Identities,
 		m.Lineages,
+		m.Made,
 		m.Names,
 		m.Protected,
 		m.Reference,
@@ -471,6 +485,7 @@ type bpfPrograms struct {
 	OnExit                 *ebpf.Program `ebpf:"on_exit"`
 	OnFork                 *ebpf.Program `ebpf:"on_fork"`
 	OnListen               *ebpf.Program `ebpf:"on_listen"`
+	OnMade                 *ebpf.Program `ebpf:"on_made"`
 	OnMmap                 *ebpf.Program `ebpf:"on_mmap"`
 	OnMprotect             *ebpf.Program `ebpf:"on_mprotect"`
 	OnUnixConnect          *ebpf.Program `ebpf:"on_unix_connect"`
@@ -511,6 +526,7 @@ func (p *bpfPrograms) Close() error {
 		p.OnExit,
 		p.OnFork,
 		p.OnListen,
+		p.OnMade,
 		p.OnMmap,
 		p.OnMprotect,
 		p.OnUnixConnect,
