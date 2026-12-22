@@ -198,6 +198,8 @@ const (
 	bpfProgAuditPtraceTraceme     = "audit_ptrace_traceme"
 	bpfProgAuditSocketRecvmsg     = "audit_socket_recvmsg"
 	bpfProgAuditSocketSendmsg     = "audit_socket_sendmsg"
+	bpfProgAuditUnixMaySend       = "audit_unix_may_send"
+	bpfProgAuditUnixStreamConnect = "audit_unix_stream_connect"
 	bpfProgDesktopConnect         = "desktop_connect"
 	bpfProgLsmFileOpen            = "lsm_file_open"
 	bpfProgLsmInodeCreate         = "lsm_inode_create"
@@ -213,6 +215,8 @@ const (
 	bpfProgLsmPtraceTraceme       = "lsm_ptrace_traceme"
 	bpfProgLsmSocketRecvmsg       = "lsm_socket_recvmsg"
 	bpfProgLsmSocketSendmsg       = "lsm_socket_sendmsg"
+	bpfProgLsmUnixMaySend         = "lsm_unix_may_send"
+	bpfProgLsmUnixStreamConnect   = "lsm_unix_stream_connect"
 	bpfProgOnExec                 = "on_exec"
 	bpfProgOnExit                 = "on_exit"
 	bpfProgOnFork                 = "on_fork"
@@ -290,6 +294,8 @@ type bpfProgramSpecs struct {
 	AuditPtraceTraceme     *ebpf.ProgramSpec `ebpf:"audit_ptrace_traceme"`
 	AuditSocketRecvmsg     *ebpf.ProgramSpec `ebpf:"audit_socket_recvmsg"`
 	AuditSocketSendmsg     *ebpf.ProgramSpec `ebpf:"audit_socket_sendmsg"`
+	AuditUnixMaySend       *ebpf.ProgramSpec `ebpf:"audit_unix_may_send"`
+	AuditUnixStreamConnect *ebpf.ProgramSpec `ebpf:"audit_unix_stream_connect"`
 	DesktopConnect         *ebpf.ProgramSpec `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.ProgramSpec `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.ProgramSpec `ebpf:"lsm_inode_create"`
@@ -305,6 +311,8 @@ type bpfProgramSpecs struct {
 	LsmPtraceTraceme       *ebpf.ProgramSpec `ebpf:"lsm_ptrace_traceme"`
 	LsmSocketRecvmsg       *ebpf.ProgramSpec `ebpf:"lsm_socket_recvmsg"`
 	LsmSocketSendmsg       *ebpf.ProgramSpec `ebpf:"lsm_socket_sendmsg"`
+	LsmUnixMaySend         *ebpf.ProgramSpec `ebpf:"lsm_unix_may_send"`
+	LsmUnixStreamConnect   *ebpf.ProgramSpec `ebpf:"lsm_unix_stream_connect"`
 	OnExec                 *ebpf.ProgramSpec `ebpf:"on_exec"`
 	OnExit                 *ebpf.ProgramSpec `ebpf:"on_exit"`
 	OnFork                 *ebpf.ProgramSpec `ebpf:"on_fork"`
@@ -466,6 +474,8 @@ type bpfPrograms struct {
 	AuditPtraceTraceme     *ebpf.Program `ebpf:"audit_ptrace_traceme"`
 	AuditSocketRecvmsg     *ebpf.Program `ebpf:"audit_socket_recvmsg"`
 	AuditSocketSendmsg     *ebpf.Program `ebpf:"audit_socket_sendmsg"`
+	AuditUnixMaySend       *ebpf.Program `ebpf:"audit_unix_may_send"`
+	AuditUnixStreamConnect *ebpf.Program `ebpf:"audit_unix_stream_connect"`
 	DesktopConnect         *ebpf.Program `ebpf:"desktop_connect"`
 	LsmFileOpen            *ebpf.Program `ebpf:"lsm_file_open"`
 	LsmInodeCreate         *ebpf.Program `ebpf:"lsm_inode_create"`
@@ -481,6 +491,8 @@ type bpfPrograms struct {
 	LsmPtraceTraceme       *ebpf.Program `ebpf:"lsm_ptrace_traceme"`
 	LsmSocketRecvmsg       *ebpf.Program `ebpf:"lsm_socket_recvmsg"`
 	LsmSocketSendmsg       *ebpf.Program `ebpf:"lsm_socket_sendmsg"`
+	LsmUnixMaySend         *ebpf.Program `ebpf:"lsm_unix_may_send"`
+	LsmUnixStreamConnect   *ebpf.Program `ebpf:"lsm_unix_stream_connect"`
 	OnExec                 *ebpf.Program `ebpf:"on_exec"`
 	OnExit                 *ebpf.Program `ebpf:"on_exit"`
 	OnFork                 *ebpf.Program `ebpf:"on_fork"`
@@ -507,6 +519,8 @@ func (p *bpfPrograms) Close() error {
 		p.AuditPtraceTraceme,
 		p.AuditSocketRecvmsg,
 		p.AuditSocketSendmsg,
+		p.AuditUnixMaySend,
+		p.AuditUnixStreamConnect,
 		p.DesktopConnect,
 		p.LsmFileOpen,
 		p.LsmInodeCreate,
@@ -522,6 +536,8 @@ func (p *bpfPrograms) Close() error {
 		p.LsmPtraceTraceme,
 		p.LsmSocketRecvmsg,
 		p.LsmSocketSendmsg,
+		p.LsmUnixMaySend,
+		p.LsmUnixStreamConnect,
 		p.OnExec,
 		p.OnExit,
 		p.OnFork,

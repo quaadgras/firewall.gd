@@ -191,6 +191,11 @@ func namesHome(paths []string, chains [][]Exe) bool {
 
 // namesHomes reports whether anything in the policy is in "~/".
 func (p *Policy) namesHomes() bool {
+	for exe := range p.Args {
+		if inHome(exe) {
+			return true
+		}
+	}
 	for _, r := range p.Rules {
 		if namesHome(r.Paths, r.Allow) {
 			return true
@@ -213,6 +218,18 @@ func (p *Policy) namesHomes() bool {
 // whose paths are not in a home is one rule, with a lineage of each home for
 // each lineage that names one.
 func (p *Policy) expand(homes []Home) {
+	args := make(map[string]int, len(p.Args))
+	for exe, n := range p.Args {
+		if !inHome(exe) {
+			args[exe] = max(args[exe], n)
+			continue
+		}
+		for _, h := range homes {
+			path := ofHome(exe, h.Dir)
+			args[path] = max(args[path], n)
+		}
+	}
+	p.Args = args
 	var rules []Rule
 	for _, r := range p.Rules {
 		if !slices.ContainsFunc(r.Paths, inHome) {
@@ -378,7 +395,8 @@ type Rule struct {
 	// everything in it, to a depth of twelve levels.
 	Paths []string `json:"paths"`
 	// Guard is the kinds of access refused: "read", "write" or both.
-	// Writing covers creating, renaming and removing.
+	// Writing covers creating, renaming and removing, and connecting to a
+	// socket.
 	Guard []string `json:"guard"`
 	// Allow lists the lineages that may pass. A lineage is every
 	// executable exec'd on the way from init to the process, in order, as
@@ -502,8 +520,8 @@ func (p *Policy) validate() error {
 		if g, ok := member[exe]; ok && !isGroup {
 			return fmt.Errorf("args: %s is in group %s: count its arguments by the group's name", exe, g)
 		}
-		if !isGroup && !filepath.IsAbs(exe) && (exe == "" || strings.Contains(exe, "/")) {
-			return fmt.Errorf("args: executable %q is neither an absolute path, a group, nor a bare name", exe)
+		if !isGroup && !isPath(exe) && (exe == "" || strings.Contains(exe, "/")) {
+			return fmt.Errorf("args: executable %q is neither an absolute path, one in ~/, a group, nor a bare name", exe)
 		}
 		if n < 1 || n > lineage.MaxArgs {
 			return fmt.Errorf("args: %s counts %d arguments, it can count 1 to %d", exe, n, lineage.MaxArgs)

@@ -65,7 +65,12 @@
         "~/.config/cosmic/com.system76.CosmicTerm",
         "~/.config/autostart",
         "~/.config/fish",
-        "~/.config/micro"
+        "~/.config/micro",
+        "~/.bash_completion",
+        "~/.config/bash_completion",
+        "~/.local/share/bash-completion",
+        "~/.exrc",
+        "~/.nexrc"
       ],
       "guard": ["write"],
       "allow": [[["TERMINAL"], ["SHELL"], "EDITOR"]]

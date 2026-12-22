@@ -147,6 +147,7 @@ struct unix_address {
 
 struct unix_sock {
 	struct unix_address *addr;
+	struct path path;
 } CORE;
 
 struct bpf_sock_addr_kern {
@@ -1634,6 +1635,49 @@ int BPF_PROG(audit_inode_setattr, void *idmap, struct dentry *dentry)
 {
 	check(dentry, WANT_WRITE, OP_CHANGE);
 	written(dentry->d_inode);
+	return 0;
+}
+
+// connects reports whether the current process must be refused the use of
+// the socket at the other end. A socket that has a name in the filesystem is
+// reached by it, and to reach it is to write to it, as it is to the kernel:
+// whoever can write to it has what the program that listens there does for
+// those who ask.
+static __always_inline bool connects(struct sock *other)
+{
+	struct unix_sock *u;
+
+	if (!other)
+		return false;
+	u = bpf_skc_to_unix_sock(other);
+	if (!u)
+		return false;
+	return check(u->path.dentry, WANT_WRITE, OP_CONNECT);
+}
+
+SEC("lsm/unix_stream_connect")
+int BPF_PROG(lsm_unix_stream_connect, struct sock *sock, struct sock *other)
+{
+	return connects(other) ? -EPERM : 0;
+}
+
+SEC("fentry/security_unix_stream_connect")
+int BPF_PROG(audit_unix_stream_connect, struct sock *sock, struct sock *other)
+{
+	connects(other);
+	return 0;
+}
+
+SEC("lsm/unix_may_send")
+int BPF_PROG(lsm_unix_may_send, struct socket *sock, struct socket *other)
+{
+	return connects(other->sk) ? -EPERM : 0;
+}
+
+SEC("fentry/security_unix_may_send")
+int BPF_PROG(audit_unix_may_send, struct socket *sock, struct socket *other)
+{
+	connects(other->sk);
 	return 0;
 }
 
